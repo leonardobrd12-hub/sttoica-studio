@@ -475,7 +475,7 @@ def activar_pago_en_linea(matricula, concepto, monto, neto, payment_id):
     if concepto in PAQUETES:
         pq = PAQUETES[concepto]
         rest = parse_int(a.get("Clases_Restantes", "")) or 0
-        conserva = rest if a["Estado"] == "Activa" else 0
+        conserva = rest
         actualizar_celdas("alumnas", idx + 2, {
             "Estatus_Pago": "Pagado", "Paquete": concepto,
             "Clases_Restantes": pq["clases"] + conserva,
@@ -934,7 +934,7 @@ def tab_alumnas(al):
                 a = al.loc[idx]
                 pq = PAQUETES[paquete]
                 rest = parse_int(a.get("Clases_Restantes", "")) or 0
-                conserva = rest if a["Estado"] == "Activa" else 0
+                conserva = rest
                 actualizar_celdas("alumnas", idx + 2, {
                     "Estatus_Pago": "Pagado", "Paquete": paquete,
                     "Clases_Restantes": pq["clases"] + conserva,
