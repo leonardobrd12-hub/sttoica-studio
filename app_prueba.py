@@ -13,6 +13,8 @@ import streamlit as st
 from google.oauth2.service_account import Credentials
 from gspread.utils import rowcol_to_a1
 
+import pagos
+
 try:
     from zoneinfo import ZoneInfo
     TZ = ZoneInfo("America/Monterrey")
@@ -52,6 +54,8 @@ RESERVAS_COLS = [
     "Fecha", "Hora", "Alumna", "Instructor", "Estatus", "Timestamp",
     "ID_Alumna", "Asistencia", "Pago_Registrado"
 ]
+# Orden fijo: pagos.py lee la columna G (PaymentID) y H (Estado) por posición
+PAGOS_COLS = ["Fecha", "Matricula", "Concepto", "Monto", "Neto", "Metodo", "PaymentID", "Estado"]
 
 # Paleta Sttoica
 GUINDA = "#4A1525"
@@ -328,7 +332,16 @@ def hojas():
         "finanzas": ss.sheet1,
         "alumnas": asegurar_hoja(ss, "Alumnas", ALUMNAS_COLS),
         "reservas": asegurar_hoja(ss, "Reservas", RESERVAS_COLS),
+        "pagos": asegurar_hoja(ss, "Pagos", PAGOS_COLS),  # se crea sola si no existe
     }
+
+
+def pagos_activos() -> bool:
+    """True si hay sección [mercadopago] en secrets; si no, la app funciona igual pero sin cobros en línea."""
+    try:
+        return "mercadopago" in st.secrets
+    except Exception:
+        return False
 
 
 @st.cache_data(ttl=20, show_spinner=False)
@@ -437,6 +450,50 @@ def ajustar_clases(id_alumna: str, nombre: str, delta: int):
     if actual is None:
         return
     actualizar_celdas("alumnas", idx + 2, {"Clases_Restantes": max(0, actual + delta)})
+
+
+def activar_pago_en_linea(matricula, concepto, monto, neto, payment_id):
+    """
+    pagos.py llama esto UNA sola vez cuando un pago de Mercado Pago queda Aprobado.
+    Si el concepto es un paquete (misma lógica que "Registrar pago / renovar paquete"):
+    marca a la alumna como Pagado, suma las clases y pone el nuevo vencimiento.
+    Siempre anota el ingreso en Finanzas y, si hay, la comisión de Mercado Pago como gasto.
+    """
+    refrescar()
+    al = preparar_alumnas()
+    if al.empty:
+        raise RuntimeError("no hay alumnas registradas")
+    m = al["ID"].str.strip().str.upper() == str(matricula).strip().upper()
+    if not m.any():
+        raise RuntimeError(f"no encontré la matrícula {matricula}")
+    idx = al[m].index[0]
+    a = al.loc[idx]
+    nombre = str(a["Nombre"])
+    monto = float(monto or 0)
+    detalle = f"Mercado Pago {nombre} #{payment_id}"
+
+    if concepto in PAQUETES:
+        pq = PAQUETES[concepto]
+        rest = parse_int(a.get("Clases_Restantes", "")) or 0
+        conserva = rest if a["Estado"] == "Activa" else 0
+        actualizar_celdas("alumnas", idx + 2, {
+            "Estatus_Pago": "Pagado", "Paquete": concepto,
+            "Clases_Restantes": pq["clases"] + conserva,
+            "Vencimiento": str(hoy() + timedelta(days=pq["dias"]))})
+        filas = [fila_finanza("Ingreso", f"Paquete {concepto}", "Paquete de clases", detalle, monto, "Estudio")]
+    else:
+        filas = [fila_finanza("Ingreso", concepto, "Ingreso General", detalle, monto, "Estudio")]
+
+    try:
+        comision = round(monto - float(neto), 2)
+    except (TypeError, ValueError):
+        comision = 0
+    if comision > 0:
+        filas.append(fila_finanza("Gasto", "Comisión", "Comisiones", f"Comisión Mercado Pago #{payment_id}",
+                                  comision, "N/A", n=1))
+
+    hojas()["finanzas"].append_rows(filas, value_input_option="RAW")
+    refrescar()
 
 
 def ocupacion(res: pd.DataFrame, fecha, hora, instructor) -> int:
@@ -588,6 +645,12 @@ def vista_alumna():
         else:
             st.caption(f"Solo se puede cancelar con {HORAS_MIN_CANCELAR} horas de anticipación.")
 
+    # Pagar en línea (va antes de "Agendar" para que también la vean las alumnas
+    # con pago pendiente o paquete vencido, que no pueden agendar)
+    if pagos_activos():
+        with st.expander("💳 Pagar en línea", expanded=estado != "Activa"):
+            pagos.seccion_pagar(id_al, nombre=str(nombre))
+
     # Agendar
     if estado != "Activa":
         mensajes = {
@@ -595,7 +658,8 @@ def vista_alumna():
             "Vencida": "❌ Tu paquete de clases está VENCIDO. Comunícate a recepción para renovarlo.",
             "Sin clases": "❌ Ya usaste todas las clases de tu paquete. Comunícate a recepción para renovar.",
         }
-        st.error(mensajes.get(estado, "Acceso denegado."))
+        extra = " También puedes pagar en línea en «💳 Pagar en línea», aquí arriba." if pagos_activos() else ""
+        st.error(mensajes.get(estado, "Acceso denegado.") + extra)
         return
 
     html(titulo("AGENDAR NUEVA CLASE"))
@@ -935,6 +999,10 @@ def tab_finanzas():
             fila_finanza(tipo, tipo_clase, categoria, f"App - {categoria}", monto, instructor), value_input_option="RAW")
         terminar("¡Movimiento guardado con éxito!")
 
+    if pagos_activos():
+        html(f"<hr style='border-color:{CREMA_OSCURO};margin:20px 0;'>")
+        pagos.seccion_pagos_duena(hojas()["pagos"], al_aprobar=activar_pago_en_linea)
+
 
 def tab_datos(fin, res):
     if fin.empty or "Monto_Num" not in fin.columns:
@@ -1032,6 +1100,10 @@ try:
 
     if "flash" in st.session_state:
         st.toast(st.session_state.pop("flash"), icon="✅")
+
+    # Si la alumna viene regresando de Mercado Pago (?payment_id=...), verificar y anotar el pago
+    if pagos_activos():
+        pagos.procesar_regreso(hojas()["pagos"], al_aprobar=activar_pago_en_linea)
 
     modo = st.radio("¿Cómo deseas ingresar?", ["Soy Alumna", "Administrador"], horizontal=True, key="modo")
     st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
