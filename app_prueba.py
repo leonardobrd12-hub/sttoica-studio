@@ -919,6 +919,10 @@ def aviso_paquete(info, con_pago=True):
             pagos.seccion_pagar(str(info["ID"]).strip(), nombre=str(info["Nombre"]))
 
 
+def ir_a_tarjetas():
+    st.session_state["nav_al"] = "Logros"
+
+
 def alumna_inicio(info, res):
     id_al, nombre = str(info["ID"]).strip(), str(info["Nombre"])
     primer = escape(nombre.split()[0]) if nombre.split() else "Alumna"
@@ -942,6 +946,9 @@ def alumna_inicio(info, res):
          f"{r['racha']} {'semana' if r['racha'] == 1 else 'semanas'} de racha</p>"
          f"<p style='margin:2px 0 0 0;font-size:0.8rem;color:{CREMA_OSCURO};'>Nivel {nom_nivel}</p></div></div>"
          f"<p style='margin:12px 0 0 0;font-size:0.82rem;color:{CREMA_OSCURO};'>{sub}</p></div>")
+
+    if tarjetas and asistidas:
+        st.button("📸 Crear mi tarjeta para Instagram", key="ir_tarjetas", type="primary", width="stretch", on_click=ir_a_tarjetas)
 
     restantes, vence = parse_int(info.get("Clases_Restantes", "")), parse_fecha(info.get("Vencimiento", ""))
     html(mini_cards([
@@ -1155,6 +1162,10 @@ def alumna_logros(info, res, df_al):
     fechas = [a[0] for a in asistidas]
     r = rec.calcular_racha(fechas, por_marcar, hoy())
 
+    # Va primero porque es lo que más les gusta a las alumnas
+    if tarjetas:
+        compartir_logros(nombre, asistidas, r["racha"])
+
     html(titulo(f"RETO DE {MESES[hoy().month - 1].upper()}"))
     mes = rec.clases_del_mes(fechas, hoy())
     falta = rec.META_RETO - mes
@@ -1182,9 +1193,6 @@ def alumna_logros(info, res, df_al):
                   f"<div><p style='margin:0;font-size:0.8rem;font-weight:700;line-height:1.25;color:{GUINDA if lograda else TEXTO_SUAVE};'>{nom}</p>"
                   f"<p style='margin:0;font-size:0.72rem;color:{TEXTO_SUAVE};'>{'Lograda' if lograda else f'{avance} de {meta}'}</p></div></div>")
     html(f"<div style='display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px;'>{cajas}</div>")
-
-    if tarjetas:
-        compartir_logros(nombre, asistidas, r["racha"])
 
     html(titulo(f"TABLA DE {MESES[hoy().month - 1].upper()}"))
     tabla = []
