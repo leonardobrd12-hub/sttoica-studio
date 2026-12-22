@@ -13,7 +13,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-VERSION = 4  # app_prueba.py revisa este número para no quedarse con una versión vieja en memoria
+VERSION = 5  # app_prueba.py revisa este número para no quedarse con una versión vieja en memoria
 ANCHO, ALTO = 1080, 1920
 GUINDA, CREMA, ROSA = "#4A1525", "#F8F6F0", "#E7BBC5"
 GUINDA_SUAVE, GRIS_ROSA, LINEA = "#6E4450", "#7D5F67", "#8A4A5B"
@@ -24,6 +24,19 @@ FRASES = [(1, "🌱", "En marcha"), (4, "✨", "Entusiasta"), (7, "💪", "Const
           (10, "🔥", "Imparable"), (14, "👑", "Legendaria")]
 CARPETA = Path(__file__).parent
 ZONA_ARCO = (150, 270, 780, 980)  # x, y, ancho y alto de la foto en el estilo Arco
+
+
+ALTO_COMPARTIR = 215  # px que ocupa boton_compartir_html en la página
+# Una página web no puede entregarle la imagen a Instagram (eso solo lo hacen las apps instaladas): el botón abre la cámara
+# de historias y la alumna elige la tarjeta de su galería. Solo sale en celulares.
+AYUDA_INSTAGRAM = """
+<div id="ig" hidden style="border-top:1px solid #DED7CB;margin-top:6px;padding-top:10px;text-align:center">
+<p style="font:13px -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#6E4450;margin:0 0 8px">¿No ves Instagram? En Compartir
+elige <b>Guardar imagen</b> y luego toca aquí. Tu tarjeta será la más reciente de tu galería.</p>
+<a href="instagram://story-camera" target="_blank" rel="noopener" style="display:block;box-sizing:border-box;width:100%;padding:12px 16px;
+border-radius:999px;border:1px solid #4A1525;background:#fff;color:#4A1525;text-decoration:none;
+font:700 16px -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif">Abrir Instagram</a></div>
+<script>if (/iPhone|iPad|Android/i.test(navigator.userAgent)) document.getElementById("ig").hidden = false;</script>"""
 
 
 def _sans(tam: int, peso: int = 400):
@@ -261,20 +274,20 @@ def estilos_foto(total: int, este_mes: int, racha: int, fecha: dict, nombre: str
             for n, hacer, zona in lista]
 
 
-ALTO_EDITOR = 764  # px que ocupa editor_foto_html en la página
+ALTO_EDITOR = 880  # px que ocupa editor_foto_html en la página
 
 
-def editor_foto_html(estilos: list, nombre_archivo: str, titulo: str) -> str:
+def editor_foto_html(estilos: list, nombre_archivo: str) -> str:
     """
     Toma o elige la foto, la acomoda y arma la tarjeta en el navegador de la alumna.
     La foto nunca sale de su celular: por eso es rápido y no hay nada que guardar.
     """
     datos = [{"nombre": e["nombre"], "zona": e["zona"], "capa": base64.b64encode(e["capa"]).decode()} for e in estilos]
-    cambios = {"__ESTILOS__": json.dumps(datos), "__NOMBRE__": json.dumps(nombre_archivo), "__TITULO__": json.dumps(titulo)}
+    cambios = {"__ESTILOS__": json.dumps(datos), "__NOMBRE__": json.dumps(nombre_archivo)}
     pagina = EDITOR
     for clave, valor in cambios.items():
         pagina = pagina.replace(clave, valor)
-    return pagina
+    return pagina + AYUDA_INSTAGRAM
 
 
 EDITOR = """
@@ -403,7 +416,7 @@ $("c").addEventListener("click", async () => {
   if (!(navigator.canShare && navigator.canShare({files: [listo]}))) {
     di("Este navegador no permite compartir directo. Descarga la imagen y súbela a tu historia."); return;
   }
-  try { await navigator.share({files: [listo], title: __TITULO__}); }
+  try { await navigator.share({files: [listo]}); }
   catch (e) { if (e.name !== "AbortError") di("No se pudo abrir Compartir. Descarga la imagen y súbela a tu historia."); }
 });
 $("d").addEventListener("click", () => {
@@ -415,7 +428,7 @@ $("d").addEventListener("click", () => {
 </script>"""
 
 
-def boton_compartir_html(imagen: bytes, nombre_archivo: str, tipo: str, titulo: str) -> str:
+def boton_compartir_html(imagen: bytes, nombre_archivo: str, tipo: str) -> str:
     """Botón que abre el menú Compartir del celular (Instagram, WhatsApp, guardar imagen)."""
     datos = base64.b64encode(imagen).decode()
     return f"""
@@ -432,7 +445,7 @@ document.getElementById("c").addEventListener("click", async () => {{
     aviso.textContent = "Este navegador no permite compartir directo. Descarga la imagen y súbela a tu historia.";
     return;
   }}
-  try {{ await navigator.share({{files: [archivo], title: {json.dumps(titulo)}}}); }}
+  try {{ await navigator.share({{files: [archivo]}}); }}
   catch (e) {{ if (e.name !== "AbortError") aviso.textContent = "No se pudo abrir Compartir. Descarga la imagen y súbela a tu historia."; }}
 }});
-</script>"""
+</script>""" + AYUDA_INSTAGRAM

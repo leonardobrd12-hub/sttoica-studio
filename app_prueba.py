@@ -22,7 +22,7 @@ import recompensas as rec
 
 try:
     import tarjetas
-    if getattr(tarjetas, "VERSION", 0) != 4:  # quedó en memoria una versión vieja: se vuelve a leer el archivo
+    if getattr(tarjetas, "VERSION", 0) != 5:  # quedó en memoria una versión vieja: se vuelve a leer el archivo
         tarjetas = importlib.reload(tarjetas)
 except Exception:
     tarjetas = None  # si falta tarjetas.py la app funciona igual, solo sin la sección para compartir
@@ -36,7 +36,8 @@ except Exception:
 # ------------------------------------------------------------------
 # 1. CONFIGURACIÓN DEL SISTEMA
 # ------------------------------------------------------------------
-ICONO = Path(__file__).parent / "icono.png"
+LOGO = Path(__file__).parent / "logo.png"
+ICONO = Path(__file__).parent / "icono.png"  # el logo en círculo, para la pestaña del navegador
 st.set_page_config(page_title="Sttoica Studio", page_icon=str(ICONO) if ICONO.exists() else "✨", layout="centered")
 
 NOMBRE_SPREADSHEET = "Prueba Sttoica"
@@ -247,12 +248,13 @@ def html(s: str):
 
 
 def logo_html() -> str:
-    """El logo en círculo para el encabezado; si falta icono.png, no pone nada."""
-    if not ICONO.exists():
+    """El logo en círculo para el encabezado; si falta logo.png, no pone nada."""
+    if not LOGO.exists():
         return ""
-    datos = base64.b64encode(ICONO.read_bytes()).decode()
-    return (f"<img src='data:image/png;base64,{datos}' alt='Logo de Sttoica Studio' "
-            f"style='width:56px;height:56px;flex:none;border-radius:50%;border:1px solid {BORDE};'>")
+    datos = base64.b64encode(LOGO.read_bytes()).decode()
+    return (f"<div style='width:56px;height:56px;flex:none;border-radius:50%;background:{CREMA_OSCURO};border:1px solid {BORDE};"
+            f"display:flex;align-items:center;justify-content:center;'>"
+            f"<img src='data:image/png;base64,{datos}' alt='Logo de Sttoica Studio' style='height:32px;width:auto;'></div>")
 
 
 def titulo(txt: str) -> str:
@@ -1101,7 +1103,7 @@ def mostrar_tarjeta(imagen: bytes, archivo: str, tipo: str):
     _, centro, _ = st.columns([1, 3, 1])
     centro.image(imagen, width="stretch")
     try:
-        components.html(tarjetas.boton_compartir_html(imagen, archivo, tipo, "Sttoica Studio"), height=95)
+        components.html(tarjetas.boton_compartir_html(imagen, archivo, tipo), height=tarjetas.ALTO_COMPARTIR)
     except Exception:
         pass  # queda el botón de descargar
     st.download_button("Descargar imagen", imagen, file_name=archivo, mime=tipo, width="stretch", key="bajar_tarjeta")
@@ -1137,7 +1139,7 @@ def compartir_logros(nombre, asistidas, racha):
     fecha = {"corta": f"{DIAS[dia.weekday()]} {dia.day} de {mes}", "mini": f"{dia.day} {mes[:3]}", "mes": mes}
     # Las clases se cuentan en el mes de la última clase, para que coincidan con la fecha de la tarjeta
     estilos = capas_foto(len(fechas), rec.clases_del_mes(fechas, dia), racha, fecha, primer)
-    components.html(tarjetas.editor_foto_html(estilos, f"sttoica_clase_{len(fechas)}.jpg", "Sttoica Studio"),
+    components.html(tarjetas.editor_foto_html(estilos, f"sttoica_clase_{len(fechas)}.jpg"),
                     height=tarjetas.ALTO_EDITOR)
 
 
