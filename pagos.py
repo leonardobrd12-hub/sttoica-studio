@@ -27,6 +27,7 @@ from datetime import datetime
 import requests
 import streamlit as st
 
+VERSION = 2  # app_prueba.py revisa este número para no quedarse con una versión vieja en memoria
 API = "https://api.mercadopago.com"
 
 # Cada cuántos segundos, como máximo, se revisa Mercado Pago en busca de pagos sin anotar.
@@ -85,10 +86,14 @@ def _headers(idempotencia=None):
 # ----------------------------------------------------------------------------
 # 1) Crear el link de pago
 # ----------------------------------------------------------------------------
-def crear_link_pago(concepto: str, monto: float, matricula: str, nombre: str = "", correo: str = ""):
-    """Crea la preferencia de pago y regresa (url_de_pago, referencia)."""
+def crear_link_pago(concepto: str, monto: float, matricula: str, nombre: str = "", correo: str = "", pase: str = ""):
+    """
+    Crea la preferencia de pago y regresa (url_de_pago, referencia).
+    `pase` se agrega a la dirección de regreso para que la alumna vuelva con su sesión abierta.
+    """
     cfg = _cfg()
     app_url = cfg["app_url"].rstrip("/")
+    regreso = f"{app_url}/?pase={pase}" if pase else app_url
     referencia = f"{matricula}|{concepto}|{uuid.uuid4().hex[:8]}"
 
     cuerpo = {
@@ -100,9 +105,9 @@ def crear_link_pago(concepto: str, monto: float, matricula: str, nombre: str = "
         }],
         "external_reference": referencia,
         "back_urls": {
-            "success": app_url,
-            "pending": app_url,
-            "failure": app_url,
+            "success": regreso,
+            "pending": regreso,
+            "failure": regreso,
         },
         "auto_return": "approved",
         "statement_descriptor": "STTOICA",
@@ -360,10 +365,12 @@ def actualizar_pendientes(hoja_pagos, al_aprobar=None) -> int:
 # ----------------------------------------------------------------------------
 # 6) Interfaz: sección "Pagar" para la vista de alumna
 # ----------------------------------------------------------------------------
-def seccion_pagar(matricula: str, nombre: str = "", correo: str = "", conceptos: dict | None = None):
+def seccion_pagar(matricula: str, nombre: str = "", correo: str = "", conceptos: dict | None = None,
+                  crear_pase=None):
     """
     Dibuja la sección de pago. `conceptos` es un dict {"Mensualidad": 800, ...}.
     Si no se pasa, se usa [mercadopago.conceptos] de secrets.toml.
+    `crear_pase(matricula)` regresa el pase con el que la alumna vuelve a entrar después de pagar.
     """
     if conceptos is None:
         conceptos = dict(_cfg().get("conceptos", {"Mensualidad": 800}))
@@ -377,7 +384,8 @@ def seccion_pagar(matricula: str, nombre: str = "", correo: str = "", conceptos:
     clave = f"mp_link_{matricula}_{concepto}"
     if st.button("Generar pago", key="mp_generar", width="stretch"):
         try:
-            url, _ = crear_link_pago(concepto, monto, matricula, nombre, correo)
+            url, _ = crear_link_pago(concepto, monto, matricula, nombre, correo,
+                                     pase=crear_pase(matricula) if crear_pase else "")
             st.session_state[clave] = url
         except Exception as e:
             st.error(f"No se pudo crear el pago: {e}")

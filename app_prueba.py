@@ -1,8 +1,10 @@
 import base64
+import hashlib
 import hmac
 import importlib
 import json
 import re
+import secrets
 import threading
 import time
 from datetime import datetime, date, timedelta, time as dtime
@@ -18,6 +20,8 @@ from google.oauth2.service_account import Credentials
 from gspread.utils import rowcol_to_a1
 
 import pagos
+if getattr(pagos, "VERSION", 0) != 2:  # quedó en memoria una versión vieja: se vuelve a leer el archivo
+    pagos = importlib.reload(pagos)
 import recompensas as rec
 
 try:
@@ -65,6 +69,7 @@ PAQUETES = {
     "12 clases": {"clases": 12, "dias": 45},
 }
 
+PASE_HORAS = 2  # tiempo para volver de Mercado Pago sin escribir otra vez matrícula y PIN
 MAX_INTENTOS = 5
 BLOQUEO_SEG = 60
 
@@ -873,6 +878,47 @@ def login_alumna(df_al):
     st.warning("⚠️ ID o PIN incorrectos. Verifica tus datos o comunícate al estudio.")
 
 
+@st.cache_resource
+def pases_usados() -> dict:
+    """{código del pase: cuándo vence}. Cada pase sirve una sola vez."""
+    return {}
+
+
+def firma_pase(datos: str) -> str:
+    clave = str(st.secrets["mercadopago"]["access_token"]).encode()
+    return hmac.new(clave, f"pase|{datos}".encode(), hashlib.sha256).hexdigest()
+
+
+def crear_pase(id_al: str) -> str:
+    """Pase firmado, de un solo uso y con vencimiento. Sin la firma nadie puede inventar uno para entrar como otra alumna."""
+    matricula = base64.urlsafe_b64encode(str(id_al).strip().encode()).decode().rstrip("=")
+    datos = f"{matricula}.{int(time.time() + PASE_HORAS * 3600)}.{secrets.token_hex(8)}"
+    return f"{datos}.{firma_pase(datos)}"
+
+
+def entrar_con_pase():
+    """Si la alumna vuelve de Mercado Pago con un pase válido, le abre su sesión."""
+    pase = st.query_params.get("pase")
+    if not pase:
+        return
+    del st.query_params["pase"]
+    try:
+        datos, firma = pase.rsplit(".", 1)
+        matricula, vence, codigo = datos.split(".")
+        if not hmac.compare_digest(firma.encode(), firma_pase(datos).encode()) or int(vence) < time.time():
+            return
+        id_al = base64.urlsafe_b64decode(matricula + "=" * (-len(matricula) % 4)).decode()
+    except Exception:
+        return  # pase dañado: entra con su matrícula y PIN, como siempre
+    usados = pases_usados()
+    for viejo in [c for c, v in list(usados.items()) if v < time.time()]:
+        usados.pop(viejo, None)
+    if codigo in usados:
+        return
+    usados[codigo] = int(vence)
+    st.session_state["al_id"] = id_al
+
+
 def salir_alumna():
     for k in ("al_id", "ultima_reserva", "por_confirmar"):
         st.session_state.pop(k, None)
@@ -916,7 +962,7 @@ def aviso_paquete(info, con_pago=True):
     st.error(mensajes.get(info["Estado"], "Acceso denegado."))
     if con_pago and pagos_activos():
         with st.expander("💳 Pagar en línea", expanded=True):
-            pagos.seccion_pagar(str(info["ID"]).strip(), nombre=str(info["Nombre"]))
+            pagos.seccion_pagar(str(info["ID"]).strip(), nombre=str(info["Nombre"]), crear_pase=crear_pase)
 
 
 def ir_a_tarjetas():
@@ -1232,7 +1278,7 @@ def alumna_cuenta(info, idx, res):
         aviso_paquete(info)
     elif pagos_activos():
         with st.expander("💳 Pagar en línea"):
-            pagos.seccion_pagar(id_al, nombre=nombre)
+            pagos.seccion_pagar(id_al, nombre=nombre, crear_pase=crear_pase)
 
     visible = str(info.get("En_Tabla", "")).strip().lower() != "no"
     nuevo = st.toggle("Aparecer en la tabla del mes", value=visible,
@@ -2066,6 +2112,7 @@ try:
 
     # Si la alumna viene regresando de Mercado Pago (?payment_id=...), verificar y anotar el pago
     if pagos_activos():
+        entrar_con_pase()
         pagos.procesar_regreso(hojas()["pagos"], al_aprobar=activar_pago_en_linea)
 
     modo = st.radio("¿Cómo deseas ingresar?", ["Soy Alumna", "Administrador"], horizontal=True, width="stretch", key="modo")
