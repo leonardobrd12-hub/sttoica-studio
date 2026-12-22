@@ -13,7 +13,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-VERSION = 5  # app_prueba.py revisa este número para no quedarse con una versión vieja en memoria
+VERSION = 6  # app_prueba.py revisa este número para no quedarse con una versión vieja en memoria
 ANCHO, ALTO = 1080, 1920
 GUINDA, CREMA, ROSA = "#4A1525", "#F8F6F0", "#E7BBC5"
 GUINDA_SUAVE, GRIS_ROSA, LINEA = "#6E4450", "#7D5F67", "#8A4A5B"
@@ -83,7 +83,7 @@ def _logo(d, x, y, alto, color):
 
 def _marca(d, x, y, tam, color):
     """Logo y STTOICA STUDIO con las letras separadas; y es la línea base."""
-    ancho = _logo(d, x, y + round(tam * 0.22), round(tam * 1.35), color)
+    ancho = _logo(d, x, y + round(tam * 0.65), tam * 2, color)  # centrado con las letras
     x += ancho + round(tam * 0.5) if ancho else 0
     f = _titular(tam)
     for ch in "STTOICA STUDIO":
@@ -244,7 +244,7 @@ def _estilo_portada(total, este_mes, racha, fecha, nombre):
         d.text((564, 1466), "1 semana" if racha == 1 else f"{racha} semanas", font=_sans(44, 800), fill=CREMA, anchor="ls")
         d.text((564, 1520), "seguida" if racha == 1 else "seguidas", font=_sans(44), fill=CREMA, anchor="ls")
     d.text((68, 1626), f"Clase {total}, hecha.", font=_sans(44, 800), fill=ROSA, anchor="ls")
-    _logo(d, 930, 1640, 96, CREMA)
+    _logo(d, 902, 1652, 130, CREMA)
     return img
 
 

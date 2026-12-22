@@ -22,7 +22,7 @@ import recompensas as rec
 
 try:
     import tarjetas
-    if getattr(tarjetas, "VERSION", 0) != 5:  # quedó en memoria una versión vieja: se vuelve a leer el archivo
+    if getattr(tarjetas, "VERSION", 0) != 6:  # quedó en memoria una versión vieja: se vuelve a leer el archivo
         tarjetas = importlib.reload(tarjetas)
 except Exception:
     tarjetas = None  # si falta tarjetas.py la app funciona igual, solo sin la sección para compartir
@@ -1109,9 +1109,15 @@ def mostrar_tarjeta(imagen: bytes, archivo: str, tipo: str):
     st.download_button("Descargar imagen", imagen, file_name=archivo, mime=tipo, width="stretch", key="bajar_tarjeta")
 
 
+def version_tarjetas() -> str:
+    """Cambia si se actualiza tarjetas.py o el logo; así no se siguen mostrando diseños viejos guardados en memoria."""
+    logo = LOGO.stat() if LOGO.exists() else None
+    return f"{tarjetas.VERSION}-{logo.st_size if logo else 0}-{logo.st_mtime_ns if logo else 0}"
+
+
 @st.cache_data(show_spinner=False, max_entries=60)
-def capas_foto(total, este_mes, racha, fecha, nombre):
-    """Se guardan en memoria para que la sección abra rápido. No incluyen ninguna foto."""
+def capas_foto(total, este_mes, racha, fecha, nombre, version):
+    """Se guardan en memoria para que la sección abra rápido. No incluyen ninguna foto. version: ver version_tarjetas."""
     return tarjetas.estilos_foto(total, este_mes, racha, fecha, nombre)
 
 
@@ -1138,7 +1144,7 @@ def compartir_logros(nombre, asistidas, racha):
     dia, mes = ultima[0], MESES[ultima[0].month - 1]
     fecha = {"corta": f"{DIAS[dia.weekday()]} {dia.day} de {mes}", "mini": f"{dia.day} {mes[:3]}", "mes": mes}
     # Las clases se cuentan en el mes de la última clase, para que coincidan con la fecha de la tarjeta
-    estilos = capas_foto(len(fechas), rec.clases_del_mes(fechas, dia), racha, fecha, primer)
+    estilos = capas_foto(len(fechas), rec.clases_del_mes(fechas, dia), racha, fecha, primer, version_tarjetas())
     components.html(tarjetas.editor_foto_html(estilos, f"sttoica_clase_{len(fechas)}.jpg"),
                     height=tarjetas.ALTO_EDITOR)
 
