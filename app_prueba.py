@@ -1109,23 +1109,13 @@ def compartir_logros(nombre, asistidas, racha):
         mostrar_tarjeta(img, f"sttoica_{MESES[mes - 1]}_{anio}.png", "image/png")
         return
 
-    archivo = st.file_uploader("Toma una foto o elige una de tu galería", type=["jpg", "jpeg", "png", "webp"], key="tarjeta_foto")
-    st.caption("Tu foto solo se usa para crear la imagen. No se guarda ni la ve el estudio.")
-    if not archivo:
-        return
-    try:
-        foto = tarjetas.abrir_foto(archivo)
-    except Exception:
-        st.error("No se pudo abrir esa foto. Prueba con otra en formato JPG o PNG.")
-        return
-    with st.expander("Acomodar la foto"):
-        zoom = st.slider("Acercar", 1.0, 3.0, 1.0, 0.1, key="tarjeta_zoom")
-        horizontal = st.slider("Mover a los lados", 0, 100, 50, key="tarjeta_h")
-        vertical = st.slider("Mover arriba o abajo", 0, 100, 50, key="tarjeta_v")
+    import streamlit.components.v1 as components
+
     ultima = max(asistidas, key=lambda a: (a[0], hora_a_time(a[1])))
-    img = tarjetas.foto_jpg(foto, zoom, horizontal, vertical, len(fechas), rec.clases_del_mes(fechas, hoy()), racha,
-                            ultima[2], f"{DIAS[ultima[0].weekday()]} {ultima[0].day} de {MESES[ultima[0].month - 1]}")
-    mostrar_tarjeta(img, f"sttoica_clase_{len(fechas)}.jpg", "image/jpeg")
+    placa = tarjetas.placa_png(len(fechas), rec.clases_del_mes(fechas, hoy()), racha,
+                               f"{DIAS[ultima[0].weekday()]} {ultima[0].day} de {MESES[ultima[0].month - 1]}")
+    components.html(tarjetas.editor_foto_html(placa, f"sttoica_clase_{len(fechas)}.jpg", "Sttoica Studio"),
+                    height=tarjetas.ALTO_EDITOR)
 
 
 def alumna_logros(info, res, df_al):
