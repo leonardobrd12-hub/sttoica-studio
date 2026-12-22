@@ -13,7 +13,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-VERSION = 3  # app_prueba.py revisa este número para no quedarse con una versión vieja en memoria
+VERSION = 4  # app_prueba.py revisa este número para no quedarse con una versión vieja en memoria
 ANCHO, ALTO = 1080, 1920
 GUINDA, CREMA, ROSA = "#4A1525", "#F8F6F0", "#E7BBC5"
 GUINDA_SUAVE, GRIS_ROSA, LINEA = "#6E4450", "#7D5F67", "#8A4A5B"
@@ -56,8 +56,22 @@ def _ajustar(d, texto, hacer_fuente, tam, ancho):
     return f
 
 
+def _logo(d, x, y, alto, color):
+    """El logo en un solo color; x es la orilla izquierda, y la de abajo. Regresa su ancho (0 si falta logo.png)."""
+    try:
+        logo = Image.open(CARPETA / "logo.png").getchannel("A")
+    except Exception:
+        return 0
+    logo = logo.resize((round(logo.width * alto / logo.height), alto), Image.LANCZOS)
+    # d.bitmap pinta el color a través del logo, sin importar el fondo
+    d.bitmap((x, y - alto), logo, fill=color)
+    return logo.width
+
+
 def _marca(d, x, y, tam, color):
-    """STTOICA STUDIO con las letras separadas; y es la línea base."""
+    """Logo y STTOICA STUDIO con las letras separadas; y es la línea base."""
+    ancho = _logo(d, x, y + round(tam * 0.22), round(tam * 1.35), color)
+    x += ancho + round(tam * 0.5) if ancho else 0
     f = _titular(tam)
     for ch in "STTOICA STUDIO":
         d.text((x, y), ch, font=f, fill=color, anchor="ls")
@@ -217,12 +231,14 @@ def _estilo_portada(total, este_mes, racha, fecha, nombre):
         d.text((564, 1466), "1 semana" if racha == 1 else f"{racha} semanas", font=_sans(44, 800), fill=CREMA, anchor="ls")
         d.text((564, 1520), "seguida" if racha == 1 else "seguidas", font=_sans(44), fill=CREMA, anchor="ls")
     d.text((68, 1626), f"Clase {total}, hecha.", font=_sans(44, 800), fill=ROSA, anchor="ls")
+    _logo(d, 930, 1640, 96, CREMA)
     return img
 
 
 def _estilo_numero(total, este_mes, racha, fecha, nombre):
-    img = _degradado([(0, 0), (.42, 0), (.72, .9), (1, 1)], GUINDA)
+    img = _degradado([(0, .6), (.26, 0), (.42, 0), (.72, .9), (1, 1)], GUINDA)
     d = ImageDraw.Draw(img)
+    _marca(d, 80, 300, 44, CREMA)
     d.text((66, 1502), str(total), font=_ajustar(d, str(total), lambda t: _sans(t, 800), 430, 580), fill=CREMA, anchor="ls")
     d.text((80, 1576), "clase con Sttoica" if total == 1 else "clases con Sttoica", font=_sans(58, 800), fill=CREMA, anchor="ls")
     d.text((80, 1640), f"{este_mes} este mes" + (f", {_semanas(racha)}" if racha else ""), font=_sans(42, 500), fill=ROSA, anchor="ls")

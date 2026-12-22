@@ -1,3 +1,4 @@
+import base64
 import hmac
 import importlib
 import json
@@ -6,6 +7,7 @@ import threading
 import time
 from datetime import datetime, date, timedelta, time as dtime
 from html import escape
+from pathlib import Path
 from urllib.parse import quote
 
 import altair as alt
@@ -20,7 +22,7 @@ import recompensas as rec
 
 try:
     import tarjetas
-    if getattr(tarjetas, "VERSION", 0) != 3:  # quedó en memoria una versión vieja: se vuelve a leer el archivo
+    if getattr(tarjetas, "VERSION", 0) != 4:  # quedó en memoria una versión vieja: se vuelve a leer el archivo
         tarjetas = importlib.reload(tarjetas)
 except Exception:
     tarjetas = None  # si falta tarjetas.py la app funciona igual, solo sin la sección para compartir
@@ -34,7 +36,8 @@ except Exception:
 # ------------------------------------------------------------------
 # 1. CONFIGURACIÓN DEL SISTEMA
 # ------------------------------------------------------------------
-st.set_page_config(page_title="Sttoica Studio", page_icon="✨", layout="centered")
+ICONO = Path(__file__).parent / "icono.png"
+st.set_page_config(page_title="Sttoica Studio", page_icon=str(ICONO) if ICONO.exists() else "✨", layout="centered")
 
 NOMBRE_SPREADSHEET = "Prueba Sttoica"
 
@@ -241,6 +244,15 @@ def parse_int(v):
 
 def html(s: str):
     st.markdown(s, unsafe_allow_html=True)
+
+
+def logo_html() -> str:
+    """El logo en círculo para el encabezado; si falta icono.png, no pone nada."""
+    if not ICONO.exists():
+        return ""
+    datos = base64.b64encode(ICONO.read_bytes()).decode()
+    return (f"<img src='data:image/png;base64,{datos}' alt='Logo de Sttoica Studio' "
+            f"style='width:56px;height:56px;flex:none;border-radius:50%;border:1px solid {BORDE};'>")
 
 
 def titulo(txt: str) -> str:
@@ -2031,7 +2043,7 @@ try:
     html(f"""<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:15px;">
 <div><h2 style="margin:0;color:{GUINDA};font-size:1.7rem;font-weight:800;letter-spacing:1px;">STTOICA STUDIO</h2>
 <p style="margin:0;color:{TEXTO_SUAVE};font-size:0.85rem;letter-spacing:2px;text-transform:uppercase;">Elevate your essence</p></div>
-<div style="background-color:{CREMA_OSCURO};border-radius:50%;width:45px;height:45px;display:flex;justify-content:center;align-items:center;font-size:1.3rem;border:1px solid {BORDE};">🧘‍♀️</div></div>""")
+{logo_html()}</div>""")
 
     if "flash" in st.session_state:
         st.toast(st.session_state.pop("flash"), icon="✅")
