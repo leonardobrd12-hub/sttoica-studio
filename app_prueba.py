@@ -1,6 +1,7 @@
 import hmac
 import json
 import re
+import threading
 import time
 from datetime import datetime, date, timedelta, time as dtime
 from html import escape
@@ -29,7 +30,8 @@ st.set_page_config(page_title="Sttoica Studio", page_icon="✨", layout="centere
 
 NOMBRE_SPREADSHEET = "Prueba Sttoica"
 
-# Horario de arranque: se usa solo con las instructoras que aún no tienen el suyo en Clases → Horarios
+# Solo se usan para llenar la hoja Instructoras la primera vez.
+# Después, todo se cambia desde la app: Administrador → Equipo.
 HORARIOS = ["08:00 AM", "09:30 AM", "05:00 PM", "06:30 PM", "08:00 PM"]
 INSTRUCTORAS = ["Aby", "Dulce", "Jennifer"]
 CUPO_MAX = 8
@@ -38,6 +40,7 @@ HORAS_MIN_ESPERA = 4   # la lista de espera solo avanza si faltan al menos estas
 DIAS_SIN_VENIR = 14    # días sin asistir para avisarte que una alumna se está alejando
 DIAS_ADELANTE = 30
 
+# Tarifas normales; cada instructora puede tener las suyas en Equipo
 TARIFAS = {
     "DICTADAS": 300.0,
     "EN EL ESTUDIO SIN RESERVA": 250.0,
@@ -58,9 +61,11 @@ RESERVAS_COLS = [
     "Fecha", "Hora", "Alumna", "Instructor", "Estatus", "Timestamp",
     "ID_Alumna", "Asistencia", "Pago_Registrado", "Origen"
 ]
+# Columna de la hoja Instructoras donde va cada tarifa
+COL_TARIFA = {"DICTADAS": "Tarifa_Dictada", "EN EL ESTUDIO SIN RESERVA": "Tarifa_Sin_Reserva",
+              "NO FUE AL ESTUDIO": "Tarifa_No_Fue"}
+INSTRUCTORAS_COLS = ["Nombre", "Estatus", "Horario"] + list(COL_TARIFA.values())
 DIAS = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
-HORARIOS_COLS = ["Instructora", "Dia", "Horas"]  # una fila por instructora y día; Horas separadas por coma
-DIAS_LARGOS = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
 MESES = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
          "septiembre", "octubre", "noviembre", "diciembre"]
 # Orden fijo: pagos.py lee la columna G (PaymentID) y H (Estado) por posición
@@ -166,6 +171,10 @@ div[role="radiogroup"][role="radiogroup"] label[aria-checked="true"] p {{
     div[role="radiogroup"][role="radiogroup"] {{ gap: 5px !important; }}
     div[role="radiogroup"][role="radiogroup"] label {{ padding: 9px 2px !important; }}
     div[role="radiogroup"][role="radiogroup"] label p {{ font-size: 0.72rem !important; }}
+    /* el menú de administrador tiene 6 secciones: en celular van en dos filas */
+    .st-key-nav div[role="radiogroup"][role="radiogroup"] {{
+        grid-auto-flow: row !important; grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+    }}
 }}
 </style>
 """, unsafe_allow_html=True)
@@ -226,7 +235,7 @@ def html(s: str):
 
 
 def titulo(txt: str) -> str:
-    return (f"<p style='font-size:0.8rem;color:{TEXTO_SUAVE};font-weight:700;"
+    return (f"<p style='font-size:0.8rem;color:{TEXTO_SUAVE} !important;font-weight:700;"
             f"letter-spacing:1px;margin:14px 0 10px 0;'>{txt}</p>")
 
 
@@ -239,8 +248,8 @@ def mini_cards(items) -> str:
     cajas = "".join(
         f"<div style='flex:1;background:#FFFFFF;border:1px solid {CREMA_OSCURO};border-radius:16px;padding:12px 8px;text-align:center;"
         f"box-shadow:0 2px 6px rgba(0,0,0,0.03);'>"
-        f"<p style='margin:0;font-size:0.68rem;color:{TEXTO_SUAVE};letter-spacing:0.5px;'>{etq}</p>"
-        f"<p style='margin:4px 0 0 0;font-size:1.05rem;font-weight:800;color:{GUINDA};'>{val}</p></div>"
+        f"<p style='margin:0;font-size:0.68rem;color:{TEXTO_SUAVE} !important;letter-spacing:0.5px;'>{etq}</p>"
+        f"<p style='margin:4px 0 0 0;font-size:1.05rem;font-weight:800;color:{GUINDA} !important;'>{val}</p></div>"
         for etq, val in items)
     return f"<div style='display:flex;gap:10px;margin-bottom:16px;'>{cajas}</div>"
 
@@ -250,13 +259,14 @@ BADGES = {
     "Vencida": ("#FDE7E7", ROJO), "Sin clases": ("#FDE7E7", ROJO),
     "Por vencer": ("#FFF8E1", "#B26A00"), "Asistió": ("#E3F2E5", VERDE),
     "No asistió": ("#FDE7E7", ROJO), "Por marcar": (CREMA_OSCURO, TEXTO_SUAVE),
-    "En espera": ("#FFF8E1", "#B26A00"),
+    "En espera": ("#FFF8E1", "#B26A00"), "Sin paquete": ("#FDE7E7", ROJO),
+    "De baja": (CREMA_OSCURO, TEXTO_SUAVE),
 }
 
 
 def badge(txt: str) -> str:
     bg, fg = BADGES.get(txt, (CREMA_OSCURO, GUINDA))
-    return (f"<span style='background:{bg};color:{fg};padding:3px 10px;border-radius:999px;"
+    return (f"<span style='background:{bg};color:{fg} !important;padding:3px 10px;border-radius:999px;"
             f"font-size:0.72rem;font-weight:700;white-space:nowrap;'>{txt}</span>")
 
 
@@ -354,6 +364,18 @@ def asegurar_hoja(ss, nombre, columnas):
     return ws
 
 
+def hoja_instructoras(ss):
+    """Hoja Instructoras; si está vacía, la llena con el equipo y los horarios de siempre."""
+    ws = asegurar_hoja(ss, "Instructoras", INSTRUCTORAS_COLS)
+    if len(ws.get_all_values()) < 2:
+        header = ws.row_values(1)
+        horario = texto_horario({(d, h) for d in range(7) for h in HORARIOS})
+        base = {"Estatus": "Activa", "Horario": horario, **{COL_TARIFA[t]: m for t, m in TARIFAS.items()}}
+        ws.append_rows([[{**base, "Nombre": n}.get(c, "") for c in header] for n in INSTRUCTORAS],
+                       value_input_option="RAW")
+    return ws
+
+
 @st.cache_resource
 def hojas():
     scope = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"]
@@ -378,8 +400,8 @@ def hojas():
         "finanzas": ss.sheet1,
         "alumnas": asegurar_hoja(ss, "Alumnas", ALUMNAS_COLS),    # agrega sola la columna En_Tabla
         "reservas": asegurar_hoja(ss, "Reservas", RESERVAS_COLS),  # agrega sola la columna Origen
-        "horarios": asegurar_hoja(ss, "Horarios", HORARIOS_COLS),  # se crea sola si no existe
         "pagos": asegurar_hoja(ss, "Pagos", PAGOS_COLS),  # se crea sola si no existe
+        "instructoras": hoja_instructoras(ss),            # se crea sola con el equipo actual
     }
 
 
@@ -433,7 +455,11 @@ def estado_alumna(row) -> str:
         return "Pendiente"
     if venc and venc < hoy():
         return "Vencida"
-    if rest is not None and rest <= 0:
+    # Sin número de clases o sin vencimiento no hay paquete: antes contaba como Activa
+    # y podía reservar sin límite.
+    if rest is None or venc is None:
+        return "Sin paquete"
+    if rest <= 0:
         return "Sin clases"
     return "Activa"
 
@@ -443,6 +469,67 @@ def preparar_alumnas() -> pd.DataFrame:
     if not df.empty:
         df["Estado"] = df.apply(estado_alumna, axis=1)
     return df
+
+
+def minutos(h: str) -> int:
+    t = hora_a_time(h)
+    return t.hour * 60 + t.minute
+
+
+def hora_txt(m: int) -> str:
+    """480 -> '08:00 AM' (mismo formato que usa la hoja Reservas)"""
+    hh, mm = divmod(m, 60)
+    return f"{(hh % 12) or 12:02d}:{mm:02d} {'AM' if hh < 12 else 'PM'}"
+
+
+HORAS_POSIBLES = [hora_txt(m) for m in range(6 * 60, 21 * 60 + 30, 30)]  # 6:00 AM a 9:00 PM
+
+
+def leer_horario(txt) -> set:
+    """'Lun 08:00 AM, Mié 05:00 PM' -> {(0, '08:00 AM'), (2, '05:00 PM')}. Ignora lo que no entiende."""
+    claves = ["lun", "mar", "mi", "jue", "vie", "s", "dom"]  # 'mi' y 's' aceptan con y sin acento
+    turnos = set()
+    for dia, hh, mm, ap in re.findall(r"([A-Za-zÁÉÍÓÚáéíóú]+)\.?\s+(\d{1,2}):(\d{2})\s*([AaPp])\.?\s*[Mm]", str(txt)):
+        d = next((i for i, c in enumerate(claves) if dia.lower().startswith(c)), None)
+        if d is not None and 1 <= int(hh) <= 12 and int(mm) < 60:
+            turnos.add((d, f"{int(hh):02d}:{mm} {ap.upper()}M"))
+    return turnos
+
+
+def texto_horario(turnos) -> str:
+    return ", ".join(f"{DIAS[d]} {h}" for d, h in sorted(turnos, key=lambda t: (t[0], minutos(t[1]))))
+
+
+def equipo() -> list:
+    """Todas las instructoras de la hoja, también las que están de baja."""
+    lista, df = [], df_hoja("instructoras")
+    for idx, r in df.iterrows():
+        nombre = str(r.get("Nombre", "")).strip()
+        if not nombre:
+            continue
+        tarifas = {}
+        for tipo, normal in TARIFAS.items():
+            try:
+                tarifas[tipo] = max(0.0, float(str(r.get(COL_TARIFA[tipo], "")).replace("$", "").replace(",", "")))
+            except ValueError:
+                tarifas[tipo] = normal
+        lista.append({"idx": idx, "nombre": nombre, "tarifas": tarifas,
+                      "activa": str(r.get("Estatus", "")).strip().lower() == "activa",
+                      "horario": leer_horario(r.get("Horario", ""))})
+    return lista
+
+
+def instructoras_activas() -> list:
+    return [e["nombre"] for e in equipo() if e["activa"]]
+
+
+def tarifa_de(nombre: str, tipo_clase: str) -> float:
+    e = next((e for e in equipo() if e["nombre"] == nombre), None)
+    return e["tarifas"][tipo_clase] if e else TARIFAS[tipo_clase]
+
+
+def da_clase(nombre: str, fecha: date, hora: str) -> bool:
+    return any(e["nombre"] == nombre and e["activa"] and (fecha.weekday(), hora) in e["horario"] for e in equipo())
 
 
 def fila_por_header(nombre: str, datos: dict) -> list:
@@ -558,60 +645,6 @@ def reservas_de(res: pd.DataFrame, id_al: str, nombre: str) -> pd.DataFrame:
     return res[(ids == id_al.upper()) | ((ids == "") & (res["Alumna"] == nombre))]
 
 
-def texto_hora(t: dtime) -> str:
-    """time(17, 0) -> '05:00 PM' (mismo formato que usa la hoja Reservas)"""
-    return f"{t.hour % 12 or 12:02d}:{t.minute:02d} {'AM' if t.hour < 12 else 'PM'}"
-
-
-def leer_horas(v) -> list:
-    """'8:00 am, 05:00 PM' -> ['08:00 AM', '05:00 PM']. Ignora lo que no sea una hora."""
-    horas = set()
-    for parte in str(v).split(","):
-        try:
-            horas.add(hora_a_time(parte))
-        except Exception:
-            pass
-    return [texto_hora(t) for t in sorted(horas)]
-
-
-def horario_semanal() -> dict:
-    """{instructora: {0..6: [horas]}}. Quien no tiene horario guardado usa HORARIOS todos los días."""
-    df = df_hoja("horarios")
-    semana = {}
-    for instr in INSTRUCTORAS:
-        suyas = df[df["Instructora"].str.strip() == instr] if not df.empty else df
-        if suyas.empty:
-            semana[instr] = {d: list(HORARIOS) for d in range(7)}
-            continue
-        semana[instr] = {d: [] for d in range(7)}
-        for _, f in suyas.iterrows():
-            if f["Dia"].strip() in DIAS:
-                semana[instr][DIAS.index(f["Dia"].strip())] = leer_horas(f["Horas"])
-    return semana
-
-
-def hay_clase(fecha, hora, instructora) -> bool:
-    f = parse_fecha(fecha)
-    return bool(f) and hora in horario_semanal().get(instructora, {}).get(f.weekday(), [])
-
-
-def guardar_horario(instructora, semana: dict):
-    df = df_hoja("horarios")
-    header = leer("horarios")[0]
-    lote, nuevas = [], []
-    for d, horas in semana.items():
-        texto = ", ".join(sorted(horas, key=hora_a_time))
-        filas = [] if df.empty else df[(df["Instructora"].str.strip() == instructora) & (df["Dia"].str.strip() == DIAS[d])].index
-        for i in filas:
-            lote.append({"range": rowcol_to_a1(i + 2, header.index("Horas") + 1), "values": [[texto]]})
-        if not len(filas):
-            nuevas.append(fila_por_header("horarios", {"Instructora": instructora, "Dia": DIAS[d], "Horas": texto}))
-    if lote:
-        hojas()["horarios"].batch_update(lote, value_input_option="RAW")
-    if nuevas:
-        hojas()["horarios"].append_rows(nuevas, value_input_option="RAW")
-
-
 def en_espera(res: pd.DataFrame, fecha, hora, instructor) -> pd.DataFrame:
     if res.empty:
         return res
@@ -626,6 +659,12 @@ def misma_hora(res, id_al, nombre, fecha, hora, estatus) -> bool:
     return bool(((mias["Fecha"] == str(fecha)) & (mias["Hora"] == hora) & mias["Estatus"].isin(estatus)).any())
 
 
+@st.cache_resource
+def candado():
+    """Las reservas se hacen de una en una: así nadie usa la misma clase dos veces desde dos pestañas."""
+    return threading.Lock()
+
+
 def reservar(id_al, nombre, fecha, hora, instructora):
     """Reserva un lugar o, si la clase está llena, apunta en la lista de espera. Regresa (ok, mensaje)."""
     refrescar()
@@ -636,8 +675,8 @@ def reservar(id_al, nombre, fecha, hora, instructora):
     dt = slot_dt(str(fecha), hora)
     if not dt or dt <= ahora():
         return False, "Esa clase ya empezó. Elige otro horario."
-    if not hay_clase(fecha, hora, instructora):
-        return False, "El estudio acaba de cambiar ese horario. Elige otra clase."
+    if not da_clase(instructora, dt.date(), hora):
+        return False, "Esa clase ya no está en el horario. Elige otra."
     if misma_hora(res, id_al, nombre, fecha, hora, ["Confirmada", "En espera"]):
         return False, "Ya tienes una clase o lista de espera a esa misma hora."
 
@@ -674,8 +713,8 @@ def avanzar_espera(fecha, hora, instructora) -> list:
     if not dt or dt - ahora() < timedelta(hours=HORAS_MIN_ESPERA):
         return []
     refrescar()
-    if not hay_clase(fecha, hora, instructora):
-        return []  # la dueña quitó ese horario: ya no entra nadie más
+    if instructora not in instructoras_activas():
+        return []
     res = df_hoja("reservas")
     libres = CUPO_MAX - ocupacion(res, fecha, hora, instructora)
     entraron = []
@@ -760,7 +799,7 @@ def acceso_admin() -> bool:
 # 6. VISTA ALUMNA
 # ------------------------------------------------------------------
 def login_alumna(df_al):
-    html(tarjeta(f"<p style='font-size:0.85rem;color:{GUINDA};font-weight:700;letter-spacing:1px;margin:0;'>"
+    html(tarjeta(f"<p style='font-size:0.85rem;color:{GUINDA} !important;font-weight:700;letter-spacing:1px;margin:0;'>"
                  "PORTAL DE RESERVAS STTOICA</p>"))
     restante = st.session_state.get("al_bloqueo", 0) - time.time()
     if restante > 0:
@@ -806,7 +845,7 @@ def vista_alumna():
     info = match.iloc[0]
     res = df_hoja("reservas")
     secciones = ["Inicio", "Clases", "Logros", "Cuenta"]
-    seccion = st.radio("Sección", secciones, horizontal=True, width="stretch", label_visibility="collapsed", key="nav_al")
+    seccion = st.radio("Sección", secciones, horizontal=True, label_visibility="collapsed", key="nav_al")
     st.markdown("<div style='height:6px'></div>", unsafe_allow_html=True)
     if seccion == "Inicio":
         alumna_inicio(info, res)
@@ -824,6 +863,7 @@ def aviso_paquete(info, con_pago=True):
         "Pendiente": "Tienes un pago pendiente. Comunícate a recepción para activar tu paquete.",
         "Vencida": "Tu paquete de clases está vencido. Comunícate a recepción para renovarlo.",
         "Sin clases": "Ya usaste todas las clases de tu paquete. Comunícate a recepción para renovar.",
+        "Sin paquete": "Todavía no tienes un paquete de clases. Comunícate a recepción para activarlo.",
     }
     st.error(mensajes.get(info["Estado"], "Acceso denegado."))
     if con_pago and pagos_activos():
@@ -848,12 +888,12 @@ def alumna_inicio(info, res):
     if faltan and r["racha"]:
         sub += f" Te {'falta 1 semana' if faltan == 1 else f'faltan {faltan} semanas'} para el siguiente nivel."
     html(f"<div style='background:{GUINDA};border-radius:20px;padding:22px;margin-bottom:14px;box-shadow:0 8px 18px rgba(74,21,37,0.25);'>"
-         f"<p style='margin:0;font-size:0.95rem;color:{CREMA_OSCURO};'>Hola, {primer}</p>"
+         f"<p style='margin:0;font-size:0.95rem;color:{CREMA_OSCURO} !important;'>Hola, {primer}</p>"
          f"<div style='display:flex;align-items:center;gap:14px;margin-top:8px;'><div style='font-size:2.4rem;line-height:1;'>{emoji}</div>"
-         f"<div><p style='margin:0;font-size:1.5rem;font-weight:800;line-height:1.2;color:#FFFFFF;'>"
+         f"<div><p style='margin:0;font-size:1.5rem;font-weight:800;line-height:1.2;color:#FFFFFF !important;'>"
          f"{r['racha']} {'semana' if r['racha'] == 1 else 'semanas'} de racha</p>"
-         f"<p style='margin:2px 0 0 0;font-size:0.8rem;color:{CREMA_OSCURO};'>Nivel {nom_nivel}</p></div></div>"
-         f"<p style='margin:12px 0 0 0;font-size:0.82rem;color:{CREMA_OSCURO};'>{sub}</p></div>")
+         f"<p style='margin:2px 0 0 0;font-size:0.8rem;color:{CREMA_OSCURO} !important;'>Nivel {nom_nivel}</p></div></div>"
+         f"<p style='margin:12px 0 0 0;font-size:0.82rem;color:{CREMA_OSCURO} !important;'>{sub}</p></div>")
 
     restantes, vence = parse_int(info.get("Clases_Restantes", "")), parse_fecha(info.get("Vencimiento", ""))
     html(mini_cards([
@@ -901,12 +941,14 @@ def mis_proximas(id_al, nombre, res):
         if espera:
             lugar = list(en_espera(res, r["Fecha"], r["Hora"], r["Instructor"]).index).index(idx) + 1
             extra = f" · Lugar {lugar} en la lista"
-        elif r.get("Origen", ""):
+        elif r.get("Origen", "") in ("Por avisar", "Avisada"):
             extra = " · Entraste desde la lista de espera"
+        elif r.get("Origen", "") in ("Avisar cambio", "Cambio avisado"):
+            extra = " · Cambió la instructora"
         html(tarjeta(
             f"<div style='display:flex;justify-content:space-between;align-items:center;gap:10px;'>"
-            f"<div><p style='margin:0;font-weight:700;color:#1A1817;'>{fecha_larga(dt.date())}, {escape(r['Hora'])}</p>"
-            f"<p style='margin:0;font-size:0.8rem;color:{TEXTO_SUAVE};'>Con {escape(r['Instructor'])}{extra}</p></div>"
+            f"<div><p style='margin:0;font-weight:700;color:#1A1817 !important;'>{fecha_larga(dt.date())}, {escape(r['Hora'])}</p>"
+            f"<p style='margin:0;font-size:0.8rem;color:{TEXTO_SUAVE} !important;'>Con {escape(r['Instructor'])}{extra}</p></div>"
             f"{badge('En espera') if espera else ''}</div>"))
         if espera:
             if st.button("Salir de la lista de espera", key=f"cx_{idx}", width="stretch"):
@@ -935,27 +977,31 @@ def alumna_clases(info, res):
     c1, c2 = st.columns(2)
     inicio = c1.selectbox("Semana", inicios, format_func=lambda d: "Próximos 7 días" if d == hoy()
                           else f"Desde el {d.day} de {MESES[d.month - 1]}")
-    quien = c2.selectbox("Instructora", ["Todas"] + INSTRUCTORAS)
+    quien = c2.selectbox("Instructora", ["Todas"] + instructoras_activas())
     dias = [d for d in (inicio + timedelta(days=i) for i in range(7)) if d <= ultimo]
     with st.container(key="tira_dias"):
-        fecha = st.radio("Día", dias, horizontal=True, width="stretch", label_visibility="collapsed", key=f"dia_{inicio}",
+        fecha = st.radio("Día", dias, horizontal=True, label_visibility="collapsed", key=f"dia_{inicio}",
                          format_func=lambda d: f"{DIAS[d.weekday()]} {d.day}")
 
     html(titulo(fecha_larga(fecha).upper()))
-    semana = horario_semanal()
-    instructoras = INSTRUCTORAS if quien == "Todas" else [quien]
-    del_dia = {i: semana[i][fecha.weekday()] for i in instructoras}
-    todas = sorted({h for hs in del_dia.values() for h in hs}, key=hora_a_time)
-    horas = [h for h in todas if slot_dt(str(fecha), h) > ahora()]
+    turnos = {}  # {hora: [instructoras que dan clase a esa hora ese día]}
+    for e in equipo():
+        if e["activa"] and quien in ("Todas", e["nombre"]):
+            for d, h in e["horario"]:
+                if d == fecha.weekday():
+                    turnos.setdefault(h, []).append(e["nombre"])
+    if not turnos:
+        st.info("No hay clases ese día. Elige otra fecha." if quien == "Todas"
+                else f"{quien} no da clase ese día. Elige otra fecha u otra instructora.")
+        return
+    horas = sorted((h for h in turnos if slot_dt(str(fecha), h) > ahora()), key=minutos)
     if not horas:
-        st.info("Ya no hay más clases ese día. Elige otra fecha." if todas else
-                ("No hay clases ese día. Elige otra fecha." if quien == "Todas" else
-                 f"{quien} no da clases ese día. Elige otra fecha o instructora."))
+        st.info("Ya no hay horarios disponibles para ese día. Elige otra fecha.")
         return
     for h in horas:
         dt = slot_dt(str(fecha), h)
-        html(f"<p style='margin:12px 0 2px 0;font-weight:800;color:{GUINDA};'>{h}</p>")
-        for instr in [i for i in instructoras if h in del_dia[i]]:
+        html(f"<p style='margin:12px 0 2px 0;font-weight:800;color:{GUINDA} !important;'>{h}</p>")
+        for instr in turnos[h]:
             lugares = max(0, CUPO_MAX - ocupacion(res, fecha, h, instr))
             mias = reservas_de(res, id_al, nombre)
             if not mias.empty:
@@ -970,8 +1016,8 @@ def alumna_clases(info, res):
                 detalle = "Clase llena" + (f" · {n} en espera" if n else "")
             else:
                 detalle = "Queda 1 lugar" if lugares == 1 else f"Quedan {lugares} lugares"
-            izq.markdown(f"<p style='margin:0;font-weight:600;color:#1A1817;'>{escape(instr)}</p>"
-                         f"<p style='margin:0;font-size:0.76rem;color:{ROJO if lugares <= 2 else TEXTO_SUAVE};'>{detalle}</p>",
+            izq.markdown(f"<p style='margin:0;font-weight:600;color:#1A1817 !important;'>{escape(instr)}</p>"
+                         f"<p style='margin:0;font-size:0.76rem;color:{ROJO if lugares <= 2 else TEXTO_SUAVE} !important;'>{detalle}</p>",
                          unsafe_allow_html=True)
             if not mias.empty:
                 der.button("En espera" if mias.iloc[0]["Estatus"] == "En espera" else "Reservada ✓",
@@ -987,7 +1033,8 @@ def alumna_clases(info, res):
                     st.session_state["por_confirmar"] = clave
                     st.rerun()
                 st.session_state.pop("por_confirmar", None)
-                ok, msg = reservar(id_al, nombre, fecha, h, instr)
+                with candado():
+                    ok, msg = reservar(id_al, nombre, fecha, h, instr)
                 if not ok:
                     st.error(msg)
                 else:
@@ -1009,28 +1056,25 @@ def alumna_logros(info, res, df_al):
     mes = rec.clases_del_mes(fechas, hoy())
     falta = rec.META_RETO - mes
     texto = "¡Reto cumplido!" if falta <= 0 else ("Te falta 1 clase" if falta == 1 else f"Te faltan {falta} clases")
-    html(tarjeta(f"<div style='display:flex;justify-content:space-between;'><p style='margin:0;font-weight:700;color:#1A1817;'>"
-                 f"{rec.META_RETO} clases en el mes</p><p style='margin:0;font-weight:800;color:{GUINDA};'>{mes}/{rec.META_RETO}</p></div>"
-                 f"{barra_ocupacion(mes, rec.META_RETO)}<p style='margin:8px 0 0 0;font-size:0.8rem;color:{TEXTO_SUAVE};'>{texto}</p>"))
+    html(tarjeta(f"<div style='display:flex;justify-content:space-between;'><p style='margin:0;font-weight:700;color:#1A1817 !important;'>"
+                 f"{rec.META_RETO} clases en el mes</p><p style='margin:0;font-weight:800;color:{GUINDA} !important;'>{mes}/{rec.META_RETO}</p></div>"
+                 f"{barra_ocupacion(mes, rec.META_RETO)}<p style='margin:8px 0 0 0;font-size:0.8rem;color:{TEXTO_SUAVE} !important;'>{texto}</p>"))
 
     html(titulo("MI CONSTANCIA"))
     html(mini_cards([("RACHA", f"{r['racha']} sem"), ("MEJOR RACHA", f"{r['mejor']} sem"), ("CLASES TOTALES", len(fechas))]))
-    if fechas:
-        html(tarjeta(barras_semanas(rec.por_semana(fechas, hoy()))))
-    else:
-        st.caption("Tu gráfica de clases por semana aparece con tu primera asistencia.")
+    html(tarjeta(barras_semanas(rec.por_semana(fechas, hoy()))))
     st.caption(f"Cada {rec.SEMANAS_POR_DESCANSO} semanas de racha ganas un descanso: si una semana no puedes venir, tu racha sigue. "
                + ("Tienes 1 descanso guardado." if r["descansos"] == 1 else f"Tienes {r['descansos']} descansos guardados."))
 
     html(titulo("INSIGNIAS"))
     cajas = ""
-    for emoji, nom, avance, meta in rec.insignias(asistidas, r["mejor"], INSTRUCTORAS):
+    for emoji, nom, avance, meta in rec.insignias(asistidas, r["mejor"], instructoras_activas() or INSTRUCTORAS):
         lograda = avance >= meta
         cajas += (f"<div style='background:{'#FFFFFF' if lograda else CREMA_OSCURO};border:1px solid {ROSA_PALO if lograda else BORDE};"
                   f"border-radius:16px;padding:12px;display:flex;align-items:center;gap:10px;'>"
                   f"<div style='font-size:1.5rem;{'' if lograda else 'filter:grayscale(1);opacity:0.45;'}'>{emoji}</div>"
-                  f"<div><p style='margin:0;font-size:0.8rem;font-weight:700;line-height:1.25;color:{GUINDA if lograda else TEXTO_SUAVE};'>{nom}</p>"
-                  f"<p style='margin:0;font-size:0.72rem;color:{TEXTO_SUAVE};'>{'Lograda' if lograda else f'{avance} de {meta}'}</p></div></div>")
+                  f"<div><p style='margin:0;font-size:0.8rem;font-weight:700;line-height:1.25;color:{GUINDA if lograda else TEXTO_SUAVE} !important;'>{nom}</p>"
+                  f"<p style='margin:0;font-size:0.72rem;color:{TEXTO_SUAVE} !important;'>{'Lograda' if lograda else f'{avance} de {meta}'}</p></div></div>")
     html(f"<div style='display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px;'>{cajas}</div>")
 
     html(titulo(f"TABLA DE {MESES[hoy().month - 1].upper()}"))
@@ -1063,9 +1107,9 @@ def alumna_cuenta(info, idx, res):
     restantes, vence = parse_int(info.get("Clases_Restantes", "")), parse_fecha(info.get("Vencimiento", ""))
     html(tarjeta(
         f"<div style='display:flex;justify-content:space-between;align-items:center;gap:10px;'>"
-        f"<div><p style='margin:0;font-weight:700;font-size:1.05rem;color:#1A1817;'>{escape(nombre)}</p>"
-        f"<p style='margin:0;font-size:0.8rem;color:{TEXTO_SUAVE};'>{escape(id_al)} · {escape(str(info.get('Paquete', '')) or 'Sin paquete')}</p>"
-        f"<p style='margin:0;font-size:0.8rem;color:{TEXTO_SUAVE};'>Clases: {restantes if restantes is not None else '—'} · "
+        f"<div><p style='margin:0;font-weight:700;font-size:1.05rem;color:#1A1817 !important;'>{escape(nombre)}</p>"
+        f"<p style='margin:0;font-size:0.8rem;color:{TEXTO_SUAVE} !important;'>{escape(id_al)} · {escape(str(info.get('Paquete', '')) or 'Sin paquete')}</p>"
+        f"<p style='margin:0;font-size:0.8rem;color:{TEXTO_SUAVE} !important;'>Clases: {restantes if restantes is not None else '—'} · "
         f"Vence: {vence.strftime('%d/%m/%Y') if vence else '—'}</p></div>{badge(info['Estado'])}</div>"))
     if info["Estado"] != "Activa":
         aviso_paquete(info)
@@ -1115,13 +1159,13 @@ def tab_inicio(fin, al, res):
         total_ing = fin[fin["Tipo"] == "Ingreso"]["Monto_Num"].sum()
         total_gas = fin[fin["Tipo"] == "Gasto"]["Monto_Num"].sum()
         html(f"""<div style="background-color:{GUINDA};border-radius:20px;padding:25px;color:white;display:flex;justify-content:space-between;align-items:center;box-shadow:0 8px 18px rgba(74,21,37,0.25);margin-bottom:20px;">
-<div><p style="margin:0;font-size:0.75rem;color:{CREMA_OSCURO};letter-spacing:1.5px;text-transform:uppercase;">Balance Actual</p>
-<h1 style="margin:5px 0 0 0;font-size:2.1rem;font-weight:800;color:#FFFFFF;">{formato_moneda(total_ing - total_gas)}</h1>
-<p style="margin:6px 0 0 0;font-size:0.72rem;color:{CREMA_OSCURO};">Este mes: {formato_moneda(ing_mes - gas_mes)}</p></div>
-<div style="text-align:right;"><p style="margin:0;font-size:0.75rem;color:{CREMA_OSCURO};">Ingresos</p>
-<p style="margin:0;font-size:0.95rem;color:#A5D6A7;font-weight:bold;">+${total_ing:,.2f}</p>
-<p style="margin:8px 0 0 0;font-size:0.75rem;color:{CREMA_OSCURO};">Gastos</p>
-<p style="margin:0;font-size:0.95rem;color:#EF9A9A;font-weight:bold;">-${total_gas:,.2f}</p></div></div>""")
+<div><p style="margin:0;font-size:0.75rem;color:{CREMA_OSCURO} !important;letter-spacing:1.5px;text-transform:uppercase;">Balance Actual</p>
+<h1 style="margin:5px 0 0 0;font-size:2.1rem;font-weight:800;color:#FFFFFF !important;">{formato_moneda(total_ing - total_gas)}</h1>
+<p style="margin:6px 0 0 0;font-size:0.72rem;color:{CREMA_OSCURO} !important;">Este mes: {formato_moneda(ing_mes - gas_mes)}</p></div>
+<div style="text-align:right;"><p style="margin:0;font-size:0.75rem;color:{CREMA_OSCURO} !important;">Ingresos</p>
+<p style="margin:0;font-size:0.95rem;color:#A5D6A7 !important;font-weight:bold;">+${total_ing:,.2f}</p>
+<p style="margin:8px 0 0 0;font-size:0.75rem;color:{CREMA_OSCURO} !important;">Gastos</p>
+<p style="margin:0;font-size:0.95rem;color:#EF9A9A !important;font-weight:bold;">-${total_gas:,.2f}</p></div></div>""")
 
     semana_estudio(al, res)
 
@@ -1135,6 +1179,8 @@ def tab_inicio(fin, al, res):
                 alertas.append((nom, "Pago pendiente", "Pendiente"))
             elif est == "Vencida":
                 alertas.append((nom, f"Venció el {venc.strftime('%d/%m/%Y')}" if venc else "Paquete vencido", "Vencida"))
+            elif est == "Sin paquete":
+                alertas.append((nom, "Aparece pagada, pero sin paquete: no puede reservar", "Sin paquete"))
             elif est == "Sin clases":
                 alertas.append((nom, "Sin clases disponibles", "Sin clases"))
             elif venc and (venc - hoy()).days <= 7:
@@ -1146,8 +1192,8 @@ def tab_inicio(fin, al, res):
         st.caption("Todo en orden: no hay pagos pendientes ni paquetes por vencer. ✨")
     for nom, detalle, est in alertas[:8]:
         html(tarjeta(f"<div style='display:flex;justify-content:space-between;align-items:center;gap:10px;'>"
-                     f"<div><p style='margin:0;font-weight:700;color:#1A1817;font-size:0.95rem;'>{nom}</p>"
-                     f"<p style='margin:0;font-size:0.75rem;color:{TEXTO_SUAVE};'>{detalle}</p></div>{badge(est)}</div>"))
+                     f"<div><p style='margin:0;font-weight:700;color:#1A1817 !important;font-size:0.95rem;'>{nom}</p>"
+                     f"<p style='margin:0;font-size:0.75rem;color:{TEXTO_SUAVE} !important;'>{detalle}</p></div>{badge(est)}</div>"))
     if len(alertas) > 8:
         st.caption(f"y {len(alertas) - 8} más en la pestaña Alumnas.")
 
@@ -1163,9 +1209,9 @@ def tab_inicio(fin, al, res):
                 f"<div style='display:flex;justify-content:space-between;align-items:center;'>"
                 f"<div style='display:flex;align-items:center;gap:14px;'>"
                 f"<div style='background-color:{CREMA};border-radius:50%;width:44px;height:44px;display:flex;justify-content:center;align-items:center;font-size:1.2rem;'>{'💵' if es_ing else '🛒'}</div>"
-                f"<div><p style='margin:0;font-weight:700;color:#1A1817;font-size:0.95rem;'>{escape(str(row.get('Categoria', 'N/A')))}</p>"
-                f"<p style='margin:0;font-size:0.75rem;color:{TEXTO_SUAVE};'>{escape(str(sub))}</p></div></div>"
-                f"<p style='margin:0;font-weight:700;color:{color};'>{'+' if es_ing else '-'}${float(row['Monto_Num']):,.2f}</p></div>"))
+                f"<div><p style='margin:0;font-weight:700;color:#1A1817 !important;font-size:0.95rem;'>{escape(str(row.get('Categoria', 'N/A')))}</p>"
+                f"<p style='margin:0;font-size:0.75rem;color:{TEXTO_SUAVE} !important;'>{escape(str(sub))}</p></div></div>"
+                f"<p style='margin:0;font-weight:700;color:{color} !important;'>{'+' if es_ing else '-'}${float(row['Monto_Num']):,.2f}</p></div>"))
     elif not tiene_fin:
         st.info("No hay movimientos registrados.")
 
@@ -1183,7 +1229,7 @@ def semana_estudio(al, res):
     ocup = f"{len(sem) / (clases * CUPO_MAX):.0%}" if clases else "—"
     html(titulo("LA SEMANA EN EL ESTUDIO"))
     html(mini_cards([("RESERVAS", len(sem)), ("CLASES CON GENTE", clases), ("OCUPACIÓN", ocup)]))
-    html(tarjeta(f"<p style='margin:0 0 6px 0;font-size:0.8rem;font-weight:700;color:{GUINDA};'>Reservas por semana</p>"
+    html(tarjeta(f"<p style='margin:0 0 6px 0;font-size:0.8rem;font-weight:700;color:{GUINDA} !important;'>Reservas por semana</p>"
                  + barras_semanas(rec.por_semana(list(conf["F"]), hoy(), 8))))
 
     lejos = []
@@ -1206,8 +1252,8 @@ def semana_estudio(al, res):
         nom = str(a["Nombre"])
         fila = st.container(key=f"fila_lejos_{re.sub(r'[^A-Za-z0-9]', '', str(a['ID']))}")
         izq, der = fila.columns([3, 2])
-        izq.markdown(f"<p style='margin:0;font-weight:700;color:#1A1817;'>{escape(nom)}</p>"
-                     f"<p style='margin:0;font-size:0.76rem;color:{TEXTO_SUAVE};'>{dias} días sin venir</p>",
+        izq.markdown(f"<p style='margin:0;font-weight:700;color:#1A1817 !important;'>{escape(nom)}</p>"
+                     f"<p style='margin:0;font-size:0.76rem;color:{TEXTO_SUAVE} !important;'>{dias} días sin venir</p>",
                      unsafe_allow_html=True)
         link = link_whatsapp(a.get("Telefono", ""), f"Hola {nom.split()[0]}, te extrañamos en Sttoica Studio. "
                              "¿Te aparto un lugar esta semana?")
@@ -1227,8 +1273,8 @@ def avisos_espera(al, res):
     for idx, r in pend:
         m = al[al["ID"].str.strip().str.upper() == r["ID_Alumna"].strip().upper()]
         cuando = f"{fecha_larga(parse_fecha(r['Fecha']))}, {r['Hora']}"
-        html(tarjeta(f"<p style='margin:0;font-weight:700;color:#1A1817;'>{escape(r['Alumna'])}</p>"
-                     f"<p style='margin:0;font-size:0.8rem;color:{TEXTO_SUAVE};'>{cuando} con {escape(r['Instructor'])}</p>"))
+        html(tarjeta(f"<p style='margin:0;font-weight:700;color:#1A1817 !important;'>{escape(r['Alumna'])}</p>"
+                     f"<p style='margin:0;font-size:0.8rem;color:{TEXTO_SUAVE} !important;'>{cuando} con {escape(r['Instructor'])}</p>"))
         c1, c2 = st.columns(2)
         link = link_whatsapp(m.iloc[0].get("Telefono", ""), f"Hola {r['Alumna'].split()[0]}, se liberó un lugar y ya estás dentro: "
                              f"{cuando} con {r['Instructor']}. Si no puedes venir, cancélala en la app con "
@@ -1240,73 +1286,38 @@ def avisos_espera(al, res):
             terminar("Aviso marcado.")
 
 
-def tab_horarios(res):
-    semana = horario_semanal()
-    html(titulo("HORARIO DE CADA INSTRUCTORA"))
-    instr = st.selectbox("Instructora", INSTRUCTORAS, key="hor_instr")
-    guardadas = {h for dias in semana.values() for hs in dias.values() for h in hs}
-    opciones = sorted(guardadas | set(HORARIOS) | set(st.session_state.get("horas_extra", [])), key=hora_a_time)
-
-    v = st.session_state.get("hor_version", 0)
-    with st.expander("➕ Agregar otra hora a la lista"):
-        nueva = st.time_input("Hora de la clase", value=dtime(7, 0), step=900, key="hor_nueva")
-        if st.button("Agregar hora", width="stretch"):
-            h = texto_hora(nueva)
-            st.session_state["horas_extra"] = sorted(set(st.session_state.get("horas_extra", [])) | {h})
-            terminar(f"{h} ya está en la lista. Elígela en los días que quieras y guarda.")
-
-    with st.form(f"form_horario_{instr}"):
-        elegidas = {d: st.multiselect(nombre, opciones, default=semana[instr][d], key=f"hor_{instr}_{d}_{v}",
-                                      placeholder="Descansa")
-                    for d, nombre in enumerate(DIAS_LARGOS)}
-        copiar = st.checkbox("Usar el horario del lunes también de martes a viernes", key=f"hor_copiar_{instr}_{v}")
-        enviar = st.form_submit_button(f"Guardar horario de {instr}", width="stretch")
-    if enviar:
-        if copiar:
-            elegidas.update({d: elegidas[0] for d in range(1, 5)})
-        refrescar()
-        guardar_horario(instr, elegidas)
-        st.session_state["hor_version"] = v + 1  # campos nuevos: muestran lo que quedó guardado
-        terminar(f"Horario de {instr} guardado. Las alumnas ya lo ven.")
-
-    fuera = []
-    if not res.empty:
-        vivas = res[res["Estatus"].isin(["Confirmada", "En espera"])]
-        for (f, h, i), g in vivas.groupby(["Fecha", "Hora", "Instructor"]):
-            dt = slot_dt(f, h)
-            if dt and dt > ahora() and h not in semana.get(i, {}).get(dt.weekday(), []):
-                fuera.append((dt, h, i, len(g)))
-    if fuera:
-        st.warning("Estas clases ya no están en el horario, pero tienen alumnas apuntadas. No se cancelaron solas: "
-                   "si no se van a dar, avísales y cancélalas en Asistencia.")
-        html(tarjeta("".join(
-            f"<p style='margin:0;padding:5px 0;font-size:0.88rem;color:{TEXTO};'>{fecha_larga(dt.date())}, {escape(h)} con {escape(i)}: "
-            f"{n} {'alumna' if n == 1 else 'alumnas'}</p>" for dt, h, i, n in sorted(fuera))))
-
-    html(titulo("ASÍ QUEDA LA SEMANA"))
-    filas = ""
-    for d, nombre in enumerate(DIAS_LARGOS):
-        horas = sorted({h for i in INSTRUCTORAS for h in semana[i][d]}, key=hora_a_time)
-        detalle = "".join(
-            f"<div style='display:flex;gap:10px;font-size:0.85rem;color:{TEXTO};padding:2px 0;'>"
-            f"<span style='width:74px;flex:none;color:{TEXTO_SUAVE};'>{h}</span>"
-            f"<span>{', '.join(escape(i) for i in INSTRUCTORAS if h in semana[i][d])}</span></div>" for h in horas)
-        filas += (f"<div style='padding:8px 0;'><p style='margin:0 0 2px 0;font-weight:700;color:{GUINDA};'>{nombre}</p>"
-                  + (detalle or f"<span style='font-size:0.85rem;color:{TEXTO_SUAVE};'>Sin clases</span>") + "</div>")
-    html(tarjeta(filas))
-
-
-def tab_clases(al, res):
-    vista = st.radio("Vista", ["Asistencia", "Horarios"], horizontal=True, width="stretch",
-                     label_visibility="collapsed", key="nav_clases")
-    if vista == "Horarios":
-        tab_horarios(res)
-    else:
-        tab_asistencia(al, res)
+def avisos_equipo(al, res):
+    """Alumnas a las que se les cambió la instructora o se les canceló la clase desde Equipo."""
+    if res.empty or "Origen" not in res.columns:
+        return
+    pend = [(i, r) for i, r in res[res["Origen"].isin(["Avisar cambio", "Avisar cancelación"])].iterrows()
+            if (slot_dt(r["Fecha"], r["Hora"]) or ahora()) > ahora()]
+    if not pend:
+        return
+    html(titulo("AVISAR CAMBIOS EN SUS CLASES"))
+    for idx, r in pend:
+        cambio = r["Origen"] == "Avisar cambio"
+        m = al[al["ID"].str.strip().str.upper() == r["ID_Alumna"].strip().upper()] if not al.empty else al
+        cuando = f"{fecha_larga(parse_fecha(r['Fecha']))}, {r['Hora']}"
+        detalle = f"Ahora es con {r['Instructor']}" if cambio else f"Se canceló su clase con {r['Instructor']}"
+        html(tarjeta(f"<p style='margin:0;font-weight:700;color:#1A1817 !important;'>{escape(r['Alumna'])}</p>"
+                     f"<p style='margin:0;font-size:0.8rem;color:{TEXTO_SUAVE} !important;'>{cuando} · {escape(detalle)}</p>"))
+        saludo = f"Hola {(r['Alumna'].split() or [''])[0]}, "
+        texto = (f"{saludo}tu clase del {cuando} ahora será con {r['Instructor']}. Tu lugar sigue igual." if cambio else
+                 f"{saludo}lamentamos avisarte que se canceló la clase del {cuando} con {r['Instructor']}. "
+                 "No se te descontó ninguna clase y puedes reservar otro horario en la app.")
+        link = link_whatsapp(m.iloc[0].get("Telefono", ""), texto) if not m.empty else None
+        c1, c2 = st.columns(2)
+        if link:
+            c1.link_button("📲 Avisarle", link, width="stretch")
+        if c2.button("Ya le avisé", key=f"avisq_{idx}", width="stretch"):
+            actualizar_celdas("reservas", idx + 2, {"Origen": "Cambio avisado" if cambio else "Cancelación avisada"})
+            terminar("Aviso marcado.")
 
 
 def tab_asistencia(al, res):
     avisos_espera(al, res)
+    avisos_equipo(al, res)
     html(titulo("CONTROL DE ASISTENCIA Y RESERVAS"))
     fecha = st.date_input("Ver clases del día:", value=hoy(), key="filtro_fecha")
     if res.empty:
@@ -1327,15 +1338,15 @@ def tab_asistencia(al, res):
         esperan = len(en_espera(res, fecha, hora, instr))
         html(tarjeta(
             f"<div style='display:flex;justify-content:space-between;align-items:center;'>"
-            f"<p style='margin:0;font-weight:700;color:{GUINDA};'>{escape(hora)} · {escape(instr)}</p>"
-            f"<p style='margin:0;font-size:0.8rem;color:{TEXTO_SUAVE};'>{len(g)}/{CUPO_MAX} lugares{f' · {esperan} en espera' if esperan else ''}</p></div>"
+            f"<p style='margin:0;font-weight:700;color:{GUINDA} !important;'>{escape(hora)} · {escape(instr)}</p>"
+            f"<p style='margin:0;font-size:0.8rem;color:{TEXTO_SUAVE} !important;'>{len(g)}/{CUPO_MAX} lugares{f' · {esperan} en espera' if esperan else ''}</p></div>"
             f"{barra_ocupacion(len(g), CUPO_MAX)}"))
 
         for idx, r in g.iterrows():
             fila_ui = st.container(key=f"fila_{idx}")
             c1, c2, c3, c4 = fila_ui.columns([5, 1, 1, 1])
             estado = r["Asistencia"] or "Por marcar"
-            c1.markdown(f"<p style='margin:6px 0;color:#1A1817;font-weight:600;'>{escape(r['Alumna'])} &nbsp;{badge(estado)}</p>",
+            c1.markdown(f"<p style='margin:6px 0;color:#1A1817 !important;font-weight:600;'>{escape(r['Alumna'])} &nbsp;{badge(estado)}</p>",
                         unsafe_allow_html=True)
             if c2.button("✔", key=f"ok_{idx}", help="Asistió"):
                 actualizar_celdas("reservas", idx + 2, {"Asistencia": "Asistió"})
@@ -1350,7 +1361,8 @@ def tab_asistencia(al, res):
                 terminar("Reserva cancelada." + (f" Entró {', '.join(entro)} desde la lista de espera." if entro else ""))
 
     st.markdown("<br>", unsafe_allow_html=True)
-    st.caption("Al registrar sueldos se paga una vez por clase: $300 si asistió alguien, $200 si nadie asistió.")
+    st.caption("Al registrar sueldos se paga una vez por clase, según la tarifa de cada instructora en Equipo: "
+               "la de clase dictada si asistió alguien, o la de «no fue al estudio» si nadie asistió.")
     if st.button("💸 Registrar sueldos de este día", width="stretch"):
         registrar_sueldos(dia, fecha)
 
@@ -1367,8 +1379,9 @@ def registrar_sueldos(dia: pd.DataFrame, fecha):
             continue
         tipo_clase = "DICTADAS" if (g["Asistencia"] == "Asistió").any() else "NO FUE AL ESTUDIO"
         n += 1
+        tarifa = tarifa_de(instr, tipo_clase)
         filas.append(fila_finanza("Gasto", tipo_clase, "Sueldos", f"Sueldo {instr} {fecha} {hora}",
-                                  TARIFAS[tipo_clase], instr, n))
+                                  tarifa, instr, n))
         lote += [{"range": rowcol_to_a1(i + 2, col_pago), "values": [["Sí"]]} for i in g.index]
     if not filas:
         st.warning("No hay sueldos por registrar: ya se pagaron o faltan clases por marcar asistencia."
@@ -1392,9 +1405,9 @@ def tab_alumnas(al):
             venc = parse_fecha(a.get("Vencimiento", ""))
             cards += tarjeta(
                 f"<div style='display:flex;justify-content:space-between;align-items:center;gap:10px;'>"
-                f"<div><p style='margin:0;font-weight:700;color:#1A1817;'>{escape(str(a['Nombre']))}</p>"
-                f"<p style='margin:0;font-size:0.75rem;color:{TEXTO_SUAVE};'>{escape(str(a['ID']))} · {escape(str(a.get('Paquete', '')) or 'Sin paquete')}</p>"
-                f"<p style='margin:2px 0 0 0;font-size:0.75rem;color:{TEXTO_SUAVE};'>"
+                f"<div><p style='margin:0;font-weight:700;color:#1A1817 !important;'>{escape(str(a['Nombre']))}</p>"
+                f"<p style='margin:0;font-size:0.75rem;color:{TEXTO_SUAVE} !important;'>{escape(str(a['ID']))} · {escape(str(a.get('Paquete', '')) or 'Sin paquete')}</p>"
+                f"<p style='margin:2px 0 0 0;font-size:0.75rem;color:{TEXTO_SUAVE} !important;'>"
                 f"Clases: {rest if rest is not None else '—'} · Vence: {venc.strftime('%d/%m/%Y') if venc else '—'}</p></div>"
                 f"{badge(a['Estado'])}</div>")
         html(cards)
@@ -1461,8 +1474,11 @@ def tab_alumnas(al):
             nuevo = st.selectbox("Nuevo estatus", ["Pagado", "Pendiente", "Vencido"])
             enviar = st.form_submit_button("Actualizar estatus", width="stretch")
         if enviar:
+            a = al.loc[opciones[sel]]
             actualizar_celdas("alumnas", opciones[sel] + 2, {"Estatus_Pago": nuevo})
-            terminar("Estatus actualizado.")
+            falta = nuevo == "Pagado" and estado_alumna({**a.to_dict(), "Estatus_Pago": nuevo}) == "Sin paquete"
+            terminar("Estatus actualizado. Para que pueda reservar, falta registrar su paquete." if falta
+                     else "Estatus actualizado.")
 
     with st.expander("🔑 Cambiar PIN de una alumna"):
         with st.form("form_pin", clear_on_submit=True):
@@ -1478,8 +1494,211 @@ def tab_alumnas(al):
                 terminar(f"PIN actualizado: {p}")
 
 
+def reservas_afectadas(res, nombre, quitados=None) -> pd.DataFrame:
+    """Reservas futuras de una instructora. quitados: solo las de esos turnos {(día, hora)}; None = todas."""
+    if res.empty:
+        return res
+    r = res[(res["Instructor"] == nombre) & res["Estatus"].isin(["Confirmada", "En espera"])]
+    sirve = []
+    for _, x in r.iterrows():
+        dt = slot_dt(x["Fecha"], x["Hora"])
+        sirve.append(bool(dt and dt > ahora() and (quitados is None or (dt.weekday(), x["Hora"]) in quitados)))
+    return r[pd.Series(sirve, index=r.index, dtype=bool)]
+
+
+def escribir_reservas(cambios: dict):
+    """cambios: {índice: {columna: valor}}. Todo en una sola llamada a Google Sheets."""
+    header = leer("reservas")[0]
+    lote = [{"range": rowcol_to_a1(i + 2, header.index(c) + 1), "values": [[v]]}
+            for i, vals in cambios.items() for c, v in vals.items()]
+    if lote:
+        hojas()["reservas"].batch_update(lote, value_input_option="RAW")
+
+
+def pasar_reservas(nombre, quitados, destino):
+    """Pasa las clases a otra instructora. Si en una clase no caben todas, no la mueve. Regresa (movidas, sin_lugar)."""
+    refrescar()
+    res = df_hoja("reservas")
+    cambios, sin_lugar = {}, 0
+    for (fecha, hora), g in reservas_afectadas(res, nombre, quitados).groupby(["Fecha", "Hora"]):
+        if int((g["Estatus"] == "Confirmada").sum()) > CUPO_MAX - ocupacion(res, fecha, hora, destino):
+            sin_lugar += len(g)
+            continue
+        cambios.update({i: {"Instructor": destino, "Origen": "Avisar cambio"} for i in g.index})
+    escribir_reservas(cambios)
+    refrescar()
+    return len(cambios), sin_lugar
+
+
+def cancelar_reservas(nombre, quitados) -> int:
+    """Cancela las clases y devuelve la clase a quien ya la tenía descontada (la lista de espera no descuenta)."""
+    refrescar()
+    g = reservas_afectadas(df_hoja("reservas"), nombre, quitados)
+    escribir_reservas({i: {"Estatus": "Cancelada", "Origen": "Avisar cancelación"} for i in g.index})
+    if len(g):
+        conf = g[g["Estatus"] == "Confirmada"]
+        # Se suma por alumna, para que quien tenía varias clases recupere todas
+        for (id_al, alumna), n in conf.groupby(["ID_Alumna", "Alumna"]).size().items():
+            refrescar()
+            ajustar_clases(id_al, alumna, int(n))
+    refrescar()
+    return len(g)
+
+
+def resumen_horario(turnos) -> str:
+    """Junta los días que tienen las mismas horas: 'Lun, Mié: 08:00 AM, 05:00 PM'"""
+    grupos = {}
+    for d in range(7):
+        horas = tuple(sorted((h for x, h in turnos if x == d), key=minutos))
+        if horas:
+            grupos.setdefault(horas, []).append(DIAS[d])
+    return "<br>".join(f"<b>{'Todos los días' if len(ds) == 7 else ', '.join(ds)}:</b> {', '.join(hs)}"
+                       for hs, ds in grupos.items()) or "Sin horario asignado"
+
+
+def campos_equipo(clave, horario, tarifas):
+    """Horario y tarifas dentro de un formulario. Regresa (turnos, valores de tarifa por columna)."""
+    st.caption("Horario semanal: elige las horas de cada día. Deja vacío el día que no da clase.")
+    turnos = set()
+    for d, dia in enumerate(["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]):
+        suyas = sorted((h for x, h in horario if x == d), key=minutos)
+        opciones = sorted(set(HORAS_POSIBLES) | set(suyas), key=minutos)
+        turnos |= {(d, h) for h in st.multiselect(dia, opciones, default=suyas, key=f"{clave}_d{d}",
+                                                  placeholder="No da clase")}
+    st.caption("Pago por clase ($ MXN)")
+    etiquetas = {"DICTADAS": "Clase dictada", "EN EL ESTUDIO SIN RESERVA": "En el estudio, sin reservas",
+                 "NO FUE AL ESTUDIO": "No fue al estudio"}
+    montos = {COL_TARIFA[t]: st.number_input(etiquetas[t], min_value=0.0, step=10.0, value=float(m), key=f"{clave}_{COL_TARIFA[t]}")
+              for t, m in tarifas.items()}
+    return turnos, montos
+
+
+def decidir_reservas(pend, res):
+    """Paso intermedio: baja de una instructora, o un cambio de horario con alumnas ya apuntadas."""
+    nombre, baja = pend["nombre"], pend["baja"]
+    e = next((x for x in equipo() if x["nombre"] == nombre), None)
+    if e is None:
+        st.session_state.pop("eq_pend", None)
+        st.rerun()
+    quitados = None if baja else pend["quitados"]
+    g = reservas_afectadas(res, nombre, quitados)
+    html(titulo(f"DAR DE BAJA A {escape(nombre).upper()}" if baja else f"CAMBIAR EL HORARIO DE {escape(nombre).upper()}"))
+
+    accion, destino = None, None
+    if g.empty:
+        st.info("No tiene reservas pendientes. " + ("Dejará de aparecer para reservar, pero se conserva su historial." if baja else ""))
+    else:
+        st.warning(f"Hay {len(g)} reserva(s) en las clases que se quitan.")
+        clases = sorted(g.groupby(["Fecha", "Hora"]), key=lambda x: slot_dt(*x[0]))
+        html(tarjeta("".join(
+            f"<p style='margin:0 0 6px 0;font-size:0.85rem;color:{TEXTO} !important;'><b>{fecha_larga(parse_fecha(f))}, {escape(h)}</b><br>"
+            f"{escape(', '.join(x['Alumna'] + (' (en espera)' if x['Estatus'] == 'En espera' else '') for _, x in c.iterrows()))}</p>"
+            for (f, h), c in clases)))
+        otras = [n for n in instructoras_activas() if n != nombre]
+        opciones = (["Pasarlas a otra instructora"] if otras else []) + ["Cancelarlas y devolver la clase"]
+        if not baja:
+            opciones.append("Dejarlas: esas clases sí se dan")
+        accion = st.selectbox("¿Qué hacemos con esas reservas?", opciones, key="eq_accion")
+        if accion.startswith("Pasarlas"):
+            destino = st.selectbox("¿A quién se las pasamos?", otras, key="eq_destino")
+            st.caption("Confirma antes que pueda darlas: se le asignan aunque estén fuera de su horario.")
+
+    c1, c2 = st.columns(2)
+    if c2.button("No cambiar nada", key="eq_no", width="stretch"):
+        st.session_state.pop("eq_pend", None)
+        st.rerun()
+    if not c1.button("Confirmar baja" if baja else "Confirmar cambio", key="eq_si", type="primary", width="stretch"):
+        return
+    # Primero se cierra la agenda, para que nadie reserve mientras se acomodan las demás
+    actualizar_celdas("instructoras", e["idx"] + 2, {"Estatus": "De baja"} if baja else pend["valores"])
+    msg = f"{nombre} quedó de baja." if baja else f"Horario de {nombre} actualizado."
+    if destino:
+        n, sin_lugar = pasar_reservas(nombre, quitados, destino)
+        msg += f" {n} reserva(s) pasaron a {destino}."
+        if sin_lugar:
+            msg += f" {sin_lugar} no cupieron y siguen con {nombre}."
+    elif accion and accion.startswith("Cancelarlas"):
+        msg += f" {cancelar_reservas(nombre, quitados)} reserva(s) cancelada(s)."
+    if accion and not accion.startswith("Dejarlas"):
+        msg += " Avísales desde Clases."
+    st.session_state.pop("eq_pend", None)
+    terminar(msg)
+
+
+def tab_equipo(res):
+    if "eq_pend" in st.session_state:
+        decidir_reservas(st.session_state["eq_pend"], res)
+        return
+
+    lista = sorted(equipo(), key=lambda e: not e["activa"])
+    html(titulo("INSTRUCTORAS"))
+    for e in lista:
+        t = e["tarifas"]
+        html(tarjeta(
+            f"<div style='display:flex;justify-content:space-between;align-items:center;gap:10px;'>"
+            f"<p style='margin:0;font-weight:700;color:#1A1817 !important;'>{escape(e['nombre'])}</p>"
+            f"{badge('Activa' if e['activa'] else 'De baja')}</div>"
+            f"<p style='margin:6px 0 0 0;font-size:0.8rem;color:{TEXTO_SUAVE} !important;'>{resumen_horario(e['horario'])}</p>"
+            f"<p style='margin:6px 0 0 0;font-size:0.75rem;color:{TEXTO_SUAVE} !important;'>Pago por clase: "
+            f"{formato_moneda(t['DICTADAS'])} dictada · {formato_moneda(t['EN EL ESTUDIO SIN RESERVA'])} sin reservas · "
+            f"{formato_moneda(t['NO FUE AL ESTUDIO'])} si no fue</p>"))
+        # Reservas que se quedaron con alguien de baja (por ejemplo, porque no cupieron con otra)
+        if not e["activa"] and not reservas_afectadas(res, e["nombre"]).empty:
+            st.warning(f"{e['nombre']} está de baja y todavía tiene reservas pendientes.")
+            if st.button("Resolver sus reservas", key=f"eq_res_{e['idx']}", width="stretch"):
+                st.session_state["eq_pend"] = {"nombre": e["nombre"], "baja": True}
+                st.rerun()
+
+    with st.expander("➕ Nueva instructora"):
+        with st.form("form_nueva_instructora"):
+            nombre = " ".join(st.text_input("Nombre", key="eq_nuevo_nombre").split())
+            turnos, montos = campos_equipo("eq_nuevo", set(), TARIFAS)
+            enviar = st.form_submit_button("Agregar instructora", width="stretch")
+        if enviar:
+            if not nombre:
+                st.error("Escribe el nombre de la instructora.")
+            elif nombre.lower() in [e["nombre"].lower() for e in lista]:
+                st.error("Ya hay una instructora con ese nombre. Si está de baja, reactívala; si es otra persona, agrega su apellido.")
+            elif nombre.lower() in ("todas", "estudio", "contador", "n/a"):
+                st.error("Ese nombre lo usa la app para otra cosa. Escribe otro.")
+            else:
+                hojas()["instructoras"].append_row(
+                    fila_por_header("instructoras", {"Nombre": nombre, "Estatus": "Activa", "Horario": texto_horario(turnos), **montos}),
+                    value_input_option="RAW")
+                for k in [k for k in st.session_state if str(k).startswith("eq_nuevo")]:
+                    del st.session_state[k]
+                terminar(f"{nombre} ya está en el equipo." + ("" if turnos else " Falta asignarle horario."))
+
+    if not lista:
+        return
+    html(titulo("EDITAR HORARIO Y PAGO"))
+    nombre = st.selectbox("Instructora", [e["nombre"] for e in lista], key="eq_sel")
+    e = next(x for x in lista if x["nombre"] == nombre)
+    if not e["activa"]:
+        st.caption(f"{nombre} está de baja: no aparece para reservar.")
+        if st.button(f"Reactivar a {nombre}", key="eq_alta", width="stretch"):
+            actualizar_celdas("instructoras", e["idx"] + 2, {"Estatus": "Activa"})
+            terminar(f"{nombre} está activa otra vez. Revisa su horario.")
+        return
+    with st.form(f"form_equipo_{e['idx']}"):
+        turnos, montos = campos_equipo(f"eq_{e['idx']}", e["horario"], e["tarifas"])
+        guardar = st.form_submit_button("Guardar cambios", width="stretch")
+    if guardar:
+        valores = {"Horario": texto_horario(turnos), **montos}
+        quitados = e["horario"] - turnos
+        refrescar()
+        if quitados and not reservas_afectadas(df_hoja("reservas"), nombre, quitados).empty:
+            st.session_state["eq_pend"] = {"nombre": nombre, "baja": False, "quitados": quitados, "valores": valores}
+            st.rerun()
+        actualizar_celdas("instructoras", e["idx"] + 2, valores)
+        terminar(f"Cambios de {nombre} guardados.")
+    if st.button(f"Dar de baja a {nombre}", key="eq_baja", width="stretch"):
+        st.session_state["eq_pend"] = {"nombre": nombre, "baja": True}
+        st.rerun()
+
+
 def tab_finanzas():
-    html(tarjeta(f"<p style='font-size:0.85rem;color:{GUINDA};font-weight:700;letter-spacing:1px;margin:0;'>"
+    html(tarjeta(f"<p style='font-size:0.85rem;color:{GUINDA} !important;font-weight:700;letter-spacing:1px;margin:0;'>"
                  "NUEVO REGISTRO FINANCIERO</p>"))
     tipo = st.selectbox("Tipo de Movimiento", ["Gasto", "Ingreso"])
     categoria, instructor, tipo_clase, monto = "", "", "", 0.0
@@ -1493,9 +1712,9 @@ def tab_finanzas():
         else:
             personal = st.selectbox("Personal", ["Instructoras", "Contador"])
             if personal == "Instructoras":
-                instructor = st.selectbox("Nombre de Instructora", INSTRUCTORAS)
+                instructor = st.selectbox("Nombre de Instructora", [e["nombre"] for e in equipo()])
                 tipo_clase = st.selectbox("Estatus de Clase", list(TARIFAS.keys()))
-                monto = TARIFAS[tipo_clase]
+                monto = tarifa_de(instructor, tipo_clase)
                 html(f"<div style='{aviso}'>✨ Pago automático asignado: ${monto:,.2f} MXN</div>")
             else:
                 instructor, tipo_clase, monto = "Contador", "Honorarios contables", 500.0
@@ -1526,7 +1745,7 @@ def tab_datos(fin, res):
     df_p = fin if periodo == "Todos" else fin[fin["Mes"] == periodo]
 
     if fin["Mes"].nunique() > 0:
-        st.markdown(f"<p style='font-size:0.9rem;color:{GUINDA};font-weight:600;margin-bottom:6px;'>Ingresos vs Gastos por mes</p>",
+        st.markdown(f"<p style='font-size:0.9rem;color:{GUINDA} !important;font-weight:600;margin-bottom:6px;'>Ingresos vs Gastos por mes</p>",
                     unsafe_allow_html=True)
         st.altair_chart(grafica_mensual(fin), width="stretch", theme=None)
 
@@ -1534,7 +1753,7 @@ def tab_datos(fin, res):
     ingresos = df_p[df_p["Tipo"] == "Ingreso"]
 
     def seccion(texto, serie, color, fmt="$,.0f"):
-        st.markdown(f"<p style='font-size:0.9rem;color:{GUINDA};font-weight:600;margin:15px 0 6px 0;'>{texto}</p>",
+        st.markdown(f"<p style='font-size:0.9rem;color:{GUINDA} !important;font-weight:600;margin:15px 0 6px 0;'>{texto}</p>",
                     unsafe_allow_html=True)
         st.altair_chart(grafica_barras(serie, color, fmt), width="stretch", theme=None)
 
@@ -1578,16 +1797,18 @@ def tab_datos(fin, res):
 
 def vista_admin():
     fin, al, res = preparar_fin(), preparar_alumnas(), df_hoja("reservas")
-    secciones = ["Inicio", "Clases", "Alumnas", "Finanzas", "Datos"]
-    seccion = st.radio("Sección", secciones, horizontal=True, width="stretch", label_visibility="collapsed", key="nav")
+    secciones = ["Inicio", "Clases", "Alumnas", "Equipo", "Finanzas", "Datos"]
+    seccion = st.radio("Sección", secciones, horizontal=True, label_visibility="collapsed", key="nav")
     st.markdown("<div style='height:6px'></div>", unsafe_allow_html=True)
     if seccion == secciones[0]:
         tab_inicio(fin, al, res)
     elif seccion == secciones[1]:
-        tab_clases(al, res)
+        tab_asistencia(al, res)
     elif seccion == secciones[2]:
         tab_alumnas(al)
     elif seccion == secciones[3]:
+        tab_equipo(res)
+    elif seccion == secciones[4]:
         tab_finanzas()
     else:
         tab_datos(fin, res)
@@ -1605,8 +1826,8 @@ try:
     hojas()
 
     html(f"""<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:15px;">
-<div><h2 style="margin:0;color:{GUINDA};font-size:1.7rem;font-weight:800;letter-spacing:1px;">STTOICA STUDIO</h2>
-<p style="margin:0;color:{TEXTO_SUAVE};font-size:0.85rem;letter-spacing:2px;text-transform:uppercase;">Elevate your essence</p></div>
+<div><h2 style="margin:0;color:{GUINDA} !important;font-size:1.7rem;font-weight:800;letter-spacing:1px;">STTOICA STUDIO</h2>
+<p style="margin:0;color:{TEXTO_SUAVE} !important;font-size:0.85rem;letter-spacing:2px;text-transform:uppercase;">Elevate your essence</p></div>
 <div style="background-color:{CREMA_OSCURO};border-radius:50%;width:45px;height:45px;display:flex;justify-content:center;align-items:center;font-size:1.3rem;border:1px solid {BORDE};">🧘‍♀️</div></div>""")
 
     if "flash" in st.session_state:
@@ -1616,7 +1837,7 @@ try:
     if pagos_activos():
         pagos.procesar_regreso(hojas()["pagos"], al_aprobar=activar_pago_en_linea)
 
-    modo = st.radio("¿Cómo deseas ingresar?", ["Soy Alumna", "Administrador"], horizontal=True, width="stretch", key="modo")
+    modo = st.radio("¿Cómo deseas ingresar?", ["Soy Alumna", "Administrador"], horizontal=True, key="modo")
     st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
 
     if modo == "Soy Alumna":
