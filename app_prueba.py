@@ -29,6 +29,7 @@ st.set_page_config(page_title="Sttoica Studio", page_icon="✨", layout="centere
 
 NOMBRE_SPREADSHEET = "Prueba Sttoica"
 
+# Horario de arranque: se usa solo con las instructoras que aún no tienen el suyo en Clases → Horarios
 HORARIOS = ["08:00 AM", "09:30 AM", "05:00 PM", "06:30 PM", "08:00 PM"]
 INSTRUCTORAS = ["Aby", "Dulce", "Jennifer"]
 CUPO_MAX = 8
@@ -58,6 +59,8 @@ RESERVAS_COLS = [
     "ID_Alumna", "Asistencia", "Pago_Registrado", "Origen"
 ]
 DIAS = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
+HORARIOS_COLS = ["Instructora", "Dia", "Horas"]  # una fila por instructora y día; Horas separadas por coma
+DIAS_LARGOS = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
 MESES = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
          "septiembre", "octubre", "noviembre", "diciembre"]
 # Orden fijo: pagos.py lee la columna G (PaymentID) y H (Estado) por posición
@@ -375,6 +378,7 @@ def hojas():
         "finanzas": ss.sheet1,
         "alumnas": asegurar_hoja(ss, "Alumnas", ALUMNAS_COLS),    # agrega sola la columna En_Tabla
         "reservas": asegurar_hoja(ss, "Reservas", RESERVAS_COLS),  # agrega sola la columna Origen
+        "horarios": asegurar_hoja(ss, "Horarios", HORARIOS_COLS),  # se crea sola si no existe
         "pagos": asegurar_hoja(ss, "Pagos", PAGOS_COLS),  # se crea sola si no existe
     }
 
@@ -554,6 +558,60 @@ def reservas_de(res: pd.DataFrame, id_al: str, nombre: str) -> pd.DataFrame:
     return res[(ids == id_al.upper()) | ((ids == "") & (res["Alumna"] == nombre))]
 
 
+def texto_hora(t: dtime) -> str:
+    """time(17, 0) -> '05:00 PM' (mismo formato que usa la hoja Reservas)"""
+    return f"{t.hour % 12 or 12:02d}:{t.minute:02d} {'AM' if t.hour < 12 else 'PM'}"
+
+
+def leer_horas(v) -> list:
+    """'8:00 am, 05:00 PM' -> ['08:00 AM', '05:00 PM']. Ignora lo que no sea una hora."""
+    horas = set()
+    for parte in str(v).split(","):
+        try:
+            horas.add(hora_a_time(parte))
+        except Exception:
+            pass
+    return [texto_hora(t) for t in sorted(horas)]
+
+
+def horario_semanal() -> dict:
+    """{instructora: {0..6: [horas]}}. Quien no tiene horario guardado usa HORARIOS todos los días."""
+    df = df_hoja("horarios")
+    semana = {}
+    for instr in INSTRUCTORAS:
+        suyas = df[df["Instructora"].str.strip() == instr] if not df.empty else df
+        if suyas.empty:
+            semana[instr] = {d: list(HORARIOS) for d in range(7)}
+            continue
+        semana[instr] = {d: [] for d in range(7)}
+        for _, f in suyas.iterrows():
+            if f["Dia"].strip() in DIAS:
+                semana[instr][DIAS.index(f["Dia"].strip())] = leer_horas(f["Horas"])
+    return semana
+
+
+def hay_clase(fecha, hora, instructora) -> bool:
+    f = parse_fecha(fecha)
+    return bool(f) and hora in horario_semanal().get(instructora, {}).get(f.weekday(), [])
+
+
+def guardar_horario(instructora, semana: dict):
+    df = df_hoja("horarios")
+    header = leer("horarios")[0]
+    lote, nuevas = [], []
+    for d, horas in semana.items():
+        texto = ", ".join(sorted(horas, key=hora_a_time))
+        filas = [] if df.empty else df[(df["Instructora"].str.strip() == instructora) & (df["Dia"].str.strip() == DIAS[d])].index
+        for i in filas:
+            lote.append({"range": rowcol_to_a1(i + 2, header.index("Horas") + 1), "values": [[texto]]})
+        if not len(filas):
+            nuevas.append(fila_por_header("horarios", {"Instructora": instructora, "Dia": DIAS[d], "Horas": texto}))
+    if lote:
+        hojas()["horarios"].batch_update(lote, value_input_option="RAW")
+    if nuevas:
+        hojas()["horarios"].append_rows(nuevas, value_input_option="RAW")
+
+
 def en_espera(res: pd.DataFrame, fecha, hora, instructor) -> pd.DataFrame:
     if res.empty:
         return res
@@ -578,6 +636,8 @@ def reservar(id_al, nombre, fecha, hora, instructora):
     dt = slot_dt(str(fecha), hora)
     if not dt or dt <= ahora():
         return False, "Esa clase ya empezó. Elige otro horario."
+    if not hay_clase(fecha, hora, instructora):
+        return False, "El estudio acaba de cambiar ese horario. Elige otra clase."
     if misma_hora(res, id_al, nombre, fecha, hora, ["Confirmada", "En espera"]):
         return False, "Ya tienes una clase o lista de espera a esa misma hora."
 
@@ -614,6 +674,8 @@ def avanzar_espera(fecha, hora, instructora) -> list:
     if not dt or dt - ahora() < timedelta(hours=HORAS_MIN_ESPERA):
         return []
     refrescar()
+    if not hay_clase(fecha, hora, instructora):
+        return []  # la dueña quitó ese horario: ya no entra nadie más
     res = df_hoja("reservas")
     libres = CUPO_MAX - ocupacion(res, fecha, hora, instructora)
     entraron = []
@@ -880,15 +942,20 @@ def alumna_clases(info, res):
                          format_func=lambda d: f"{DIAS[d.weekday()]} {d.day}")
 
     html(titulo(fecha_larga(fecha).upper()))
-    horas = [h for h in HORARIOS if slot_dt(str(fecha), h) > ahora()]
-    if not horas:
-        st.info("Ya no hay horarios disponibles para ese día. Elige otra fecha.")
-        return
+    semana = horario_semanal()
     instructoras = INSTRUCTORAS if quien == "Todas" else [quien]
+    del_dia = {i: semana[i][fecha.weekday()] for i in instructoras}
+    todas = sorted({h for hs in del_dia.values() for h in hs}, key=hora_a_time)
+    horas = [h for h in todas if slot_dt(str(fecha), h) > ahora()]
+    if not horas:
+        st.info("Ya no hay más clases ese día. Elige otra fecha." if todas else
+                ("No hay clases ese día. Elige otra fecha." if quien == "Todas" else
+                 f"{quien} no da clases ese día. Elige otra fecha o instructora."))
+        return
     for h in horas:
         dt = slot_dt(str(fecha), h)
         html(f"<p style='margin:12px 0 2px 0;font-weight:800;color:{GUINDA};'>{h}</p>")
-        for instr in instructoras:
+        for instr in [i for i in instructoras if h in del_dia[i]]:
             lugares = max(0, CUPO_MAX - ocupacion(res, fecha, h, instr))
             mias = reservas_de(res, id_al, nombre)
             if not mias.empty:
@@ -1173,6 +1240,71 @@ def avisos_espera(al, res):
             terminar("Aviso marcado.")
 
 
+def tab_horarios(res):
+    semana = horario_semanal()
+    html(titulo("HORARIO DE CADA INSTRUCTORA"))
+    instr = st.selectbox("Instructora", INSTRUCTORAS, key="hor_instr")
+    guardadas = {h for dias in semana.values() for hs in dias.values() for h in hs}
+    opciones = sorted(guardadas | set(HORARIOS) | set(st.session_state.get("horas_extra", [])), key=hora_a_time)
+
+    v = st.session_state.get("hor_version", 0)
+    with st.expander("➕ Agregar otra hora a la lista"):
+        nueva = st.time_input("Hora de la clase", value=dtime(7, 0), step=900, key="hor_nueva")
+        if st.button("Agregar hora", width="stretch"):
+            h = texto_hora(nueva)
+            st.session_state["horas_extra"] = sorted(set(st.session_state.get("horas_extra", [])) | {h})
+            terminar(f"{h} ya está en la lista. Elígela en los días que quieras y guarda.")
+
+    with st.form(f"form_horario_{instr}"):
+        elegidas = {d: st.multiselect(nombre, opciones, default=semana[instr][d], key=f"hor_{instr}_{d}_{v}",
+                                      placeholder="Descansa")
+                    for d, nombre in enumerate(DIAS_LARGOS)}
+        copiar = st.checkbox("Usar el horario del lunes también de martes a viernes", key=f"hor_copiar_{instr}_{v}")
+        enviar = st.form_submit_button(f"Guardar horario de {instr}", width="stretch")
+    if enviar:
+        if copiar:
+            elegidas.update({d: elegidas[0] for d in range(1, 5)})
+        refrescar()
+        guardar_horario(instr, elegidas)
+        st.session_state["hor_version"] = v + 1  # campos nuevos: muestran lo que quedó guardado
+        terminar(f"Horario de {instr} guardado. Las alumnas ya lo ven.")
+
+    fuera = []
+    if not res.empty:
+        vivas = res[res["Estatus"].isin(["Confirmada", "En espera"])]
+        for (f, h, i), g in vivas.groupby(["Fecha", "Hora", "Instructor"]):
+            dt = slot_dt(f, h)
+            if dt and dt > ahora() and h not in semana.get(i, {}).get(dt.weekday(), []):
+                fuera.append((dt, h, i, len(g)))
+    if fuera:
+        st.warning("Estas clases ya no están en el horario, pero tienen alumnas apuntadas. No se cancelaron solas: "
+                   "si no se van a dar, avísales y cancélalas en Asistencia.")
+        html(tarjeta("".join(
+            f"<p style='margin:0;padding:5px 0;font-size:0.88rem;color:{TEXTO};'>{fecha_larga(dt.date())}, {escape(h)} con {escape(i)}: "
+            f"{n} {'alumna' if n == 1 else 'alumnas'}</p>" for dt, h, i, n in sorted(fuera))))
+
+    html(titulo("ASÍ QUEDA LA SEMANA"))
+    filas = ""
+    for d, nombre in enumerate(DIAS_LARGOS):
+        horas = sorted({h for i in INSTRUCTORAS for h in semana[i][d]}, key=hora_a_time)
+        detalle = "".join(
+            f"<div style='display:flex;gap:10px;font-size:0.85rem;color:{TEXTO};padding:2px 0;'>"
+            f"<span style='width:74px;flex:none;color:{TEXTO_SUAVE};'>{h}</span>"
+            f"<span>{', '.join(escape(i) for i in INSTRUCTORAS if h in semana[i][d])}</span></div>" for h in horas)
+        filas += (f"<div style='padding:8px 0;'><p style='margin:0 0 2px 0;font-weight:700;color:{GUINDA};'>{nombre}</p>"
+                  + (detalle or f"<span style='font-size:0.85rem;color:{TEXTO_SUAVE};'>Sin clases</span>") + "</div>")
+    html(tarjeta(filas))
+
+
+def tab_clases(al, res):
+    vista = st.radio("Vista", ["Asistencia", "Horarios"], horizontal=True, width="stretch",
+                     label_visibility="collapsed", key="nav_clases")
+    if vista == "Horarios":
+        tab_horarios(res)
+    else:
+        tab_asistencia(al, res)
+
+
 def tab_asistencia(al, res):
     avisos_espera(al, res)
     html(titulo("CONTROL DE ASISTENCIA Y RESERVAS"))
@@ -1452,7 +1584,7 @@ def vista_admin():
     if seccion == secciones[0]:
         tab_inicio(fin, al, res)
     elif seccion == secciones[1]:
-        tab_asistencia(al, res)
+        tab_clases(al, res)
     elif seccion == secciones[2]:
         tab_alumnas(al)
     elif seccion == secciones[3]:

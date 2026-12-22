@@ -11,7 +11,7 @@ from datetime import date, timedelta
 META_RETO = 8            # clases en el mes para completar el reto
 SEMANAS_POR_DESCANSO = 4  # cada cuántas semanas de racha se gana un descanso
 MAX_DESCANSOS = 1        # descansos que se pueden tener guardados
-HORA_MADRUGADORA = "08:00 AM"
+HORA_TEMPRANO = 9         # cuentan como tempranas las clases que empiezan antes de las 9 AM
 
 NIVELES = [  # (semanas mínimas, emoji, nombre)
     (0, "🤍", "Por empezar"), (1, "🌱", "Semilla"), (4, "🌿", "Raíz"),
@@ -77,11 +77,19 @@ def clases_del_mes(fechas, hoy: date) -> int:
     return sum(1 for d in fechas if (d.year, d.month) == (hoy.year, hoy.month) and d <= hoy)
 
 
+def es_temprano(hora: str) -> bool:
+    h = str(hora).strip().upper()
+    try:
+        return h.endswith("AM") and int(h.split(":")[0]) % 12 < HORA_TEMPRANO
+    except ValueError:
+        return False
+
+
 def insignias(asistencias, mejor_racha: int, instructoras) -> list:
     """asistencias: [(fecha, hora, instructora)]. Regresa [(emoji, nombre, avance, meta)]."""
     total = len(asistencias)
     meses = Counter((f.year, f.month) for f, _, _ in asistencias)
-    temprano = sum(1 for _, h, _ in asistencias if h == HORA_MADRUGADORA)
+    temprano = sum(1 for _, h, _ in asistencias if es_temprano(h))
     distintas = len({i for _, _, i in asistencias if i in instructoras})
     lista = [
         ("✨", "Primera clase", total, 1), ("💪", "10 clases", total, 10),
