@@ -18,6 +18,11 @@ import pagos
 import recompensas as rec
 
 try:
+    import tarjetas
+except Exception:
+    tarjetas = None  # si falta tarjetas.py la app funciona igual, solo sin la sección para compartir
+
+try:
     from zoneinfo import ZoneInfo
     TZ = ZoneInfo("America/Monterrey")
 except Exception:
@@ -1074,6 +1079,55 @@ def alumna_clases(info, res):
                 st.caption(f"Faltan menos de {HORAS_MIN_CANCELAR} horas: si confirmas, ya no podrás cancelarla.")
 
 
+def mostrar_tarjeta(imagen: bytes, archivo: str, tipo: str):
+    """Vista previa con los botones de Compartir y Descargar."""
+    import streamlit.components.v1 as components
+
+    _, centro, _ = st.columns([1, 3, 1])
+    centro.image(imagen, width="stretch")
+    try:
+        components.html(tarjetas.boton_compartir_html(imagen, archivo, tipo, "Sttoica Studio"), height=95)
+    except Exception:
+        pass  # queda el botón de descargar
+    st.download_button("Descargar imagen", imagen, file_name=archivo, mime=tipo, width="stretch", key="bajar_tarjeta")
+
+
+def compartir_logros(nombre, asistidas, racha):
+    html(titulo("COMPARTE EN INSTAGRAM"))
+    if not asistidas:
+        st.caption("Aquí podrás crear tu tarjeta para historias con tu primera asistencia.")
+        return
+    primer = (nombre.split() or ["Alumna"])[0].capitalize()
+    fechas = [a[0] for a in asistidas]
+    cual = st.radio("Tarjeta", ["Mi mes", "Con mi foto"], horizontal=True, width="stretch",
+                    label_visibility="collapsed", key="tarjeta_cual")
+
+    if cual == "Mi mes":
+        meses = sorted({(f.year, f.month) for f in fechas}, reverse=True)
+        anio, mes = st.selectbox("Mes", meses, format_func=lambda m: f"{MESES[m[1] - 1].capitalize()} {m[0]}", key="tarjeta_mes")
+        img = tarjetas.calendario_png(primer, anio, mes, MESES[mes - 1], fechas, rec.META_RETO)
+        mostrar_tarjeta(img, f"sttoica_{MESES[mes - 1]}_{anio}.png", "image/png")
+        return
+
+    archivo = st.file_uploader("Toma una foto o elige una de tu galería", type=["jpg", "jpeg", "png", "webp"], key="tarjeta_foto")
+    st.caption("Tu foto solo se usa para crear la imagen. No se guarda ni la ve el estudio.")
+    if not archivo:
+        return
+    try:
+        foto = tarjetas.abrir_foto(archivo)
+    except Exception:
+        st.error("No se pudo abrir esa foto. Prueba con otra en formato JPG o PNG.")
+        return
+    with st.expander("Acomodar la foto"):
+        zoom = st.slider("Acercar", 1.0, 3.0, 1.0, 0.1, key="tarjeta_zoom")
+        horizontal = st.slider("Mover a los lados", 0, 100, 50, key="tarjeta_h")
+        vertical = st.slider("Mover arriba o abajo", 0, 100, 50, key="tarjeta_v")
+    ultima = max(asistidas, key=lambda a: (a[0], hora_a_time(a[1])))
+    img = tarjetas.foto_jpg(foto, zoom, horizontal, vertical, len(fechas), rec.clases_del_mes(fechas, hoy()), racha,
+                            ultima[2], f"{DIAS[ultima[0].weekday()]} {ultima[0].day} de {MESES[ultima[0].month - 1]}")
+    mostrar_tarjeta(img, f"sttoica_clase_{len(fechas)}.jpg", "image/jpeg")
+
+
 def alumna_logros(info, res, df_al):
     id_al, nombre = str(info["ID"]).strip(), str(info["Nombre"])
     asistidas, por_marcar = asistencias_de(res, id_al, nombre)
@@ -1107,6 +1161,9 @@ def alumna_logros(info, res, df_al):
                   f"<div><p style='margin:0;font-size:0.8rem;font-weight:700;line-height:1.25;color:{GUINDA if lograda else TEXTO_SUAVE};'>{nom}</p>"
                   f"<p style='margin:0;font-size:0.72rem;color:{TEXTO_SUAVE};'>{'Lograda' if lograda else f'{avance} de {meta}'}</p></div></div>")
     html(f"<div style='display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px;'>{cajas}</div>")
+
+    if tarjetas:
+        compartir_logros(nombre, asistidas, r["racha"])
 
     html(titulo(f"TABLA DE {MESES[hoy().month - 1].upper()}"))
     tabla = []
