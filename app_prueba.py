@@ -1,4 +1,5 @@
 import hmac
+import importlib
 import json
 import re
 import threading
@@ -19,6 +20,8 @@ import recompensas as rec
 
 try:
     import tarjetas
+    if getattr(tarjetas, "VERSION", 0) != 3:  # quedó en memoria una versión vieja: se vuelve a leer el archivo
+        tarjetas = importlib.reload(tarjetas)
 except Exception:
     tarjetas = None  # si falta tarjetas.py la app funciona igual, solo sin la sección para compartir
 
@@ -1092,6 +1095,12 @@ def mostrar_tarjeta(imagen: bytes, archivo: str, tipo: str):
     st.download_button("Descargar imagen", imagen, file_name=archivo, mime=tipo, width="stretch", key="bajar_tarjeta")
 
 
+@st.cache_data(show_spinner=False, max_entries=60)
+def capas_foto(total, este_mes, racha, fecha, nombre):
+    """Se guardan en memoria para que la sección abra rápido. No incluyen ninguna foto."""
+    return tarjetas.estilos_foto(total, este_mes, racha, fecha, nombre)
+
+
 def compartir_logros(nombre, asistidas, racha):
     html(titulo("COMPARTE EN INSTAGRAM"))
     if not asistidas:
@@ -1112,9 +1121,11 @@ def compartir_logros(nombre, asistidas, racha):
     import streamlit.components.v1 as components
 
     ultima = max(asistidas, key=lambda a: (a[0], hora_a_time(a[1])))
-    placa = tarjetas.placa_png(len(fechas), rec.clases_del_mes(fechas, hoy()), racha,
-                               f"{DIAS[ultima[0].weekday()]} {ultima[0].day} de {MESES[ultima[0].month - 1]}")
-    components.html(tarjetas.editor_foto_html(placa, f"sttoica_clase_{len(fechas)}.jpg", "Sttoica Studio"),
+    dia, mes = ultima[0], MESES[ultima[0].month - 1]
+    fecha = {"corta": f"{DIAS[dia.weekday()]} {dia.day} de {mes}", "mini": f"{dia.day} {mes[:3]}", "mes": mes}
+    # Las clases se cuentan en el mes de la última clase, para que coincidan con la fecha de la tarjeta
+    estilos = capas_foto(len(fechas), rec.clases_del_mes(fechas, dia), racha, fecha, primer)
+    components.html(tarjetas.editor_foto_html(estilos, f"sttoica_clase_{len(fechas)}.jpg", "Sttoica Studio"),
                     height=tarjetas.ALTO_EDITOR)
 
 
