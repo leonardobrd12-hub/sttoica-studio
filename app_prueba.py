@@ -1442,9 +1442,71 @@ def tab_clases(al, res):
         tab_asistencia(al, res)
 
 
+def registrar_asistencias(al, elegidas, fecha, hora, instructora, descontar):
+    """Anota como "Asistió" a alumnas que no reservaron. elegidas: índices de la hoja Alumnas. Regresa (listas, repetidas, sin_descuento)."""
+    refrescar()
+    res = df_hoja("reservas")
+    filas, cobrar, repetidas, sin_desc = [], [], [], []
+    for idx in elegidas:
+        a = al.loc[idx]
+        id_al, nombre = str(a["ID"]).strip(), str(a["Nombre"])
+        if misma_hora(res, id_al, nombre, fecha, hora, ["Confirmada"]):
+            repetidas.append(nombre)
+            continue
+        cobra = descontar and (parse_int(a.get("Clases_Restantes", "")) or 0) > 0
+        if cobra:
+            cobrar.append((id_al, nombre))
+        elif descontar:
+            sin_desc.append(nombre)
+        filas.append(fila_por_header("reservas", {
+            "Fecha": str(fecha), "Hora": hora, "Alumna": nombre, "Instructor": instructora, "Estatus": "Confirmada",
+            "Timestamp": ahora().strftime("%Y-%m-%d %H:%M:%S"), "ID_Alumna": id_al, "Asistencia": "Asistió",
+            # "Sin descuento": si luego se cancela, no hay clase que devolver
+            "Origen": "Agregada" if cobra else "Sin descuento"}))
+    if filas:
+        hojas()["reservas"].append_rows(filas, value_input_option="RAW")
+    for id_al, nombre in cobrar:
+        refrescar()
+        ajustar_clases(id_al, nombre, -1)
+    refrescar()
+    return len(filas), repetidas, sin_desc
+
+
+def agregar_asistencia(al):
+    with st.expander("➕ Agregar asistencia sin reserva"):
+        nombres = [e["nombre"] for e in equipo()]
+        if al.empty or not nombres:
+            st.caption("Primero registra alumnas e instructoras.")
+            return
+        opciones = {f"{a['Nombre']} · {a['ID']}": idx for idx, a in al.iterrows()}
+        with st.form("form_asistencia", clear_on_submit=True):
+            quienes = st.multiselect("Alumnas", list(opciones), key="asis_alumnas", placeholder="Elige una o varias")
+            fecha = st.date_input("Fecha de la clase", value=hoy(), max_value=hoy(), key="asis_fecha")
+            horas = sorted(set(HORAS_POSIBLES) | {h for e in equipo() for _, h in e["horario"]}, key=minutos)
+            hora = st.selectbox("Hora", horas, index=horas.index("08:00 AM"), key="asis_hora")
+            instr = st.selectbox("Instructora", nombres, key="asis_instr")
+            descontar = st.checkbox("Descontar una clase de su paquete", value=True, key="asis_descontar")
+            enviar = st.form_submit_button("Guardar asistencia", width="stretch")
+        if not enviar:
+            return
+        if not quienes:
+            st.error("Elige al menos una alumna.")
+        elif slot_dt(str(fecha), hora) > ahora():
+            st.error("Esa clase todavía no empieza. Elige una hora que ya haya pasado.")
+        else:
+            n, repetidas, sin_desc = registrar_asistencias(al, [opciones[q] for q in quienes], fecha, hora, instr, descontar)
+            msg = f"{n} asistencia(s) agregada(s)."
+            if repetidas:
+                msg += f" Ya tenían clase a esa hora: {', '.join(repetidas)}."
+            if sin_desc:
+                msg += f" Sin clases que descontar: {', '.join(sin_desc)}."
+            terminar(msg)
+
+
 def tab_asistencia(al, res):
     avisos_espera(al, res)
     avisos_equipo(al, res)
+    agregar_asistencia(al)
     html(titulo("CONTROL DE ASISTENCIA Y RESERVAS"))
     fecha = st.date_input("Ver clases del día:", value=hoy(), key="filtro_fecha")
     if res.empty:
@@ -1483,7 +1545,8 @@ def tab_asistencia(al, res):
                 terminar(f"{r['Alumna']}: No asistió")
             if c4.button("🚫", key=f"cx_adm_{idx}", help="Cancelar reserva"):
                 actualizar_celdas("reservas", idx + 2, {"Estatus": "Cancelada"})
-                ajustar_clases(r["ID_Alumna"], r["Alumna"], +1)
+                if r.get("Origen", "") != "Sin descuento":
+                    ajustar_clases(r["ID_Alumna"], r["Alumna"], +1)
                 entro = avanzar_espera(r["Fecha"], r["Hora"], r["Instructor"])
                 terminar("Reserva cancelada." + (f" Entró {', '.join(entro)} desde la lista de espera." if entro else ""))
 
