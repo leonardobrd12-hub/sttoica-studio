@@ -14,6 +14,7 @@ from google.oauth2.service_account import Credentials
 from gspread.utils import rowcol_to_a1
 
 import pagos
+import recompensas as rec
 
 try:
     from zoneinfo import ZoneInfo
@@ -32,6 +33,8 @@ HORARIOS = ["08:00 AM", "09:30 AM", "05:00 PM", "06:30 PM", "08:00 PM"]
 INSTRUCTORAS = ["Aby", "Dulce", "Jennifer"]
 CUPO_MAX = 8
 HORAS_MIN_CANCELAR = 2
+HORAS_MIN_ESPERA = 4   # la lista de espera solo avanza si faltan al menos estas horas
+DIAS_SIN_VENIR = 14    # días sin asistir para avisarte que una alumna se está alejando
 DIAS_ADELANTE = 30
 
 TARIFAS = {
@@ -49,11 +52,14 @@ PAQUETES = {
 MAX_INTENTOS = 5
 BLOQUEO_SEG = 60
 
-ALUMNAS_COLS = ["ID", "Nombre", "Telefono", "Estatus_Pago", "Paquete", "Clases_Restantes", "Vencimiento", "PIN"]
+ALUMNAS_COLS = ["ID", "Nombre", "Telefono", "Estatus_Pago", "Paquete", "Clases_Restantes", "Vencimiento", "PIN", "En_Tabla"]
 RESERVAS_COLS = [
     "Fecha", "Hora", "Alumna", "Instructor", "Estatus", "Timestamp",
-    "ID_Alumna", "Asistencia", "Pago_Registrado"
+    "ID_Alumna", "Asistencia", "Pago_Registrado", "Origen"
 ]
+DIAS = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
+MESES = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+         "septiembre", "octubre", "noviembre", "diciembre"]
 # Orden fijo: pagos.py lee la columna G (PaymentID) y H (Estado) por posición
 PAGOS_COLS = ["Fecha", "Matricula", "Concepto", "Monto", "Neto", "Metodo", "PaymentID", "Estado"]
 
@@ -142,6 +148,13 @@ div[role="radiogroup"][role="radiogroup"] label[aria-checked="true"] p {{
 [class*="st-key-fila_"] div.stButton > button {{
     padding: 0.45rem 0 !important; border-radius: 10px !important; min-height: 0 !important;
     box-shadow: none !important;
+}}
+
+/* TIRA DE DÍAS: "Lun" arriba y "22" abajo */
+.st-key-tira_dias div[role="radiogroup"][role="radiogroup"] {{ gap: 5px !important; }}
+.st-key-tira_dias div[role="radiogroup"][role="radiogroup"] label {{ border-radius: 14px !important; padding: 8px 2px !important; }}
+.st-key-tira_dias div[role="radiogroup"][role="radiogroup"] label p {{
+    white-space: normal !important; word-spacing: 100vw; font-size: 0.8rem !important;
 }}
 
 /* AJUSTES PARA CELULAR */
@@ -234,6 +247,7 @@ BADGES = {
     "Vencida": ("#FDE7E7", ROJO), "Sin clases": ("#FDE7E7", ROJO),
     "Por vencer": ("#FFF8E1", "#B26A00"), "Asistió": ("#E3F2E5", VERDE),
     "No asistió": ("#FDE7E7", ROJO), "Por marcar": (CREMA_OSCURO, TEXTO_SUAVE),
+    "En espera": ("#FFF8E1", "#B26A00"),
 }
 
 
@@ -247,6 +261,35 @@ def barra_ocupacion(n: int, cupo: int) -> str:
     pct = min(100, int(n / cupo * 100)) if cupo else 0
     return (f"<div style='background:{CREMA_OSCURO};border-radius:999px;height:8px;margin-top:8px;'>"
             f"<div style='width:{pct}%;background:{GUINDA};height:8px;border-radius:999px;'></div></div>")
+
+
+def barras_semanas(datos) -> str:
+    """Barritas por semana; la última (la actual) va en guinda."""
+    tope = max([n for _, n in datos] + [1])
+    cols = ""
+    for i, (_, n) in enumerate(datos):
+        ultima = i == len(datos) - 1
+        alto = max(4, int(n / tope * 70))
+        cols += (f"<div style='flex:1;text-align:center;'>"
+                 f"<div style='font-size:0.68rem;font-weight:700;color:{TEXTO_SUAVE};'>{n or '&nbsp;'}</div>"
+                 f"<div style='height:{alto}px;border-radius:5px;"
+                 f"background:{GUINDA if ultima else (ROSA_PALO if n else CREMA_OSCURO)};'></div></div>")
+    ini, fin = datos[0][0], datos[-1][0]
+    return (f"<div style='display:flex;gap:5px;align-items:flex-end;height:92px;'>{cols}</div>"
+            f"<div style='display:flex;justify-content:space-between;font-size:0.7rem;color:{TEXTO_SUAVE};margin-top:6px;'>"
+            f"<span>Semana del {ini.strftime('%d/%m')}</span><span>Esta semana</span></div>")
+
+
+def link_whatsapp(telefono, mensaje: str):
+    """Link a WhatsApp, o None si el teléfono no sirve. A 10 dígitos les pone lada de México."""
+    tel = solo_digitos(telefono)
+    if len(tel) == 10:
+        tel = "52" + tel
+    return f"https://wa.me/{tel}?text={quote(mensaje)}" if len(tel) >= 12 else None
+
+
+def fecha_larga(d: date) -> str:
+    return f"{DIAS[d.weekday()]} {d.day} de {MESES[d.month - 1]}"
 
 
 def grafica_barras(serie: pd.Series, color: str, fmt: str = "$,.0f"):
@@ -330,8 +373,8 @@ def hojas():
     ss = gspread.authorize(creds).open(NOMBRE_SPREADSHEET)
     return {
         "finanzas": ss.sheet1,
-        "alumnas": asegurar_hoja(ss, "Alumnas", ALUMNAS_COLS),
-        "reservas": asegurar_hoja(ss, "Reservas", RESERVAS_COLS),
+        "alumnas": asegurar_hoja(ss, "Alumnas", ALUMNAS_COLS),    # agrega sola la columna En_Tabla
+        "reservas": asegurar_hoja(ss, "Reservas", RESERVAS_COLS),  # agrega sola la columna Origen
         "pagos": asegurar_hoja(ss, "Pagos", PAGOS_COLS),  # se crea sola si no existe
     }
 
@@ -511,6 +554,103 @@ def reservas_de(res: pd.DataFrame, id_al: str, nombre: str) -> pd.DataFrame:
     return res[(ids == id_al.upper()) | ((ids == "") & (res["Alumna"] == nombre))]
 
 
+def en_espera(res: pd.DataFrame, fecha, hora, instructor) -> pd.DataFrame:
+    if res.empty:
+        return res
+    return res[(res["Fecha"] == str(fecha)) & (res["Hora"] == hora) &
+               (res["Instructor"] == instructor) & (res["Estatus"] == "En espera")]
+
+
+def misma_hora(res, id_al, nombre, fecha, hora, estatus) -> bool:
+    mias = reservas_de(res, id_al, nombre)
+    if mias.empty:
+        return False
+    return bool(((mias["Fecha"] == str(fecha)) & (mias["Hora"] == hora) & mias["Estatus"].isin(estatus)).any())
+
+
+def reservar(id_al, nombre, fecha, hora, instructora):
+    """Reserva un lugar o, si la clase está llena, apunta en la lista de espera. Regresa (ok, mensaje)."""
+    refrescar()
+    res, al = df_hoja("reservas"), preparar_alumnas()
+    yo = al[al["ID"].str.strip().str.upper() == id_al.upper()]
+    if yo.empty or yo.iloc[0]["Estado"] != "Activa":
+        return False, "Tu paquete no está activo. Revisa la sección Cuenta."
+    dt = slot_dt(str(fecha), hora)
+    if not dt or dt <= ahora():
+        return False, "Esa clase ya empezó. Elige otro horario."
+    if misma_hora(res, id_al, nombre, fecha, hora, ["Confirmada", "En espera"]):
+        return False, "Ya tienes una clase o lista de espera a esa misma hora."
+
+    llena = ocupacion(res, fecha, hora, instructora) >= CUPO_MAX
+    if llena and dt - ahora() < timedelta(hours=HORAS_MIN_ESPERA):
+        return False, "Esa clase se acaba de llenar. Elige otro horario."
+    fila = fila_por_header("reservas", {
+        "Fecha": str(fecha), "Hora": hora, "Alumna": nombre, "Instructor": instructora,
+        "Estatus": "En espera" if llena else "Confirmada",
+        "Timestamp": ahora().strftime("%Y-%m-%d %H:%M:%S"), "ID_Alumna": id_al})
+    hojas()["reservas"].append_row(fila, value_input_option="RAW")
+    refrescar()
+    if llena:
+        return True, "Quedaste en la lista de espera. No se te descuenta clase hasta que entres."
+
+    # Verificación posterior: si dos alumnas reservaron al mismo tiempo, gana quien
+    # quedó primero en la hoja; la otra reserva se cancela automáticamente.
+    res2 = df_hoja("reservas")
+    mismo = res2[(res2["Fecha"] == str(fecha)) & (res2["Hora"] == hora) &
+                 (res2["Instructor"] == instructora) & (res2["Estatus"] == "Confirmada")]
+    propias = mismo[mismo["ID_Alumna"].str.strip().str.upper() == id_al.upper()]
+    if not propias.empty and list(mismo.index).index(propias.index[-1]) + 1 > CUPO_MAX:
+        actualizar_celdas("reservas", propias.index[-1] + 2, {"Estatus": "Cancelada"})
+        refrescar()
+        return False, "Alguien tomó el último lugar al mismo tiempo. No se te descontó ninguna clase."
+    ajustar_clases(id_al, nombre, -1)
+    refrescar()
+    return True, "¡Clase agendada con éxito!"
+
+
+def avanzar_espera(fecha, hora, instructora) -> list:
+    """Mete a las primeras de la lista de espera en los lugares libres. Regresa sus nombres."""
+    dt = slot_dt(str(fecha), hora)
+    if not dt or dt - ahora() < timedelta(hours=HORAS_MIN_ESPERA):
+        return []
+    refrescar()
+    res = df_hoja("reservas")
+    libres = CUPO_MAX - ocupacion(res, fecha, hora, instructora)
+    entraron = []
+    for idx, r in en_espera(res, fecha, hora, instructora).iterrows():
+        if len(entraron) >= libres:
+            break
+        al = preparar_alumnas()
+        yo = al[al["ID"].str.strip().str.upper() == r["ID_Alumna"].strip().upper()]
+        # Se salta a quien ya no tiene paquete activo o ya tiene otra clase a esa hora
+        if yo.empty or yo.iloc[0]["Estado"] != "Activa":
+            continue
+        if misma_hora(res, r["ID_Alumna"].strip(), r["Alumna"], fecha, hora, ["Confirmada"]):
+            continue
+        actualizar_celdas("reservas", idx + 2, {"Estatus": "Confirmada", "Origen": "Por avisar"})
+        ajustar_clases(r["ID_Alumna"], r["Alumna"], -1)
+        refrescar()
+        entraron.append(r["Alumna"])
+    return entraron
+
+
+def asistencias_de(res: pd.DataFrame, id_al: str, nombre: str):
+    """([(fecha, hora, instructora)] asistidas, [fechas pasadas por marcar])"""
+    asistidas, por_marcar = [], []
+    mias = reservas_de(res, id_al, nombre)
+    if mias.empty:
+        return asistidas, por_marcar
+    for _, r in mias[mias["Estatus"] == "Confirmada"].iterrows():
+        f = parse_fecha(r["Fecha"])
+        if not f or f > hoy():
+            continue
+        if r["Asistencia"] == "Asistió":
+            asistidas.append((f, r["Hora"], r["Instructor"]))
+        elif not r["Asistencia"]:
+            por_marcar.append(f)
+    return asistidas, por_marcar
+
+
 # ------------------------------------------------------------------
 # 5. CONTROL DE ACCESO
 # ------------------------------------------------------------------
@@ -557,73 +697,134 @@ def acceso_admin() -> bool:
 # ------------------------------------------------------------------
 # 6. VISTA ALUMNA
 # ------------------------------------------------------------------
-def vista_alumna():
+def login_alumna(df_al):
     html(tarjeta(f"<p style='font-size:0.85rem;color:{GUINDA} !important;font-weight:700;letter-spacing:1px;margin:0;'>"
                  "PORTAL DE RESERVAS STTOICA</p>"))
-
-    df_al = preparar_alumnas()
-    if df_al.empty or "ID" not in df_al.columns:
-        st.warning("⚠️ El sistema de matrículas se está configurando. Vuelve a intentarlo en un momento.")
-        return
-
     restante = st.session_state.get("al_bloqueo", 0) - time.time()
     if restante > 0:
         st.error(f"Demasiados intentos. Espera {int(restante)} segundos.")
         return
-
-    matricula = st.text_input("Tu ID o matrícula (Ej. STTOICA-01)").strip()
-    pin = st.text_input("Tu PIN (por defecto, los últimos 4 dígitos de tu teléfono)",
-                        type="password", max_chars=8).strip()
-    if not matricula or not pin:
+    with st.form("form_entrar"):
+        matricula = st.text_input("Tu ID o matrícula (Ej. STTOICA-01)").strip()
+        pin = st.text_input("Tu PIN (por defecto, los últimos 4 dígitos de tu teléfono)",
+                            type="password", max_chars=8).strip()
+        entrar = st.form_submit_button("Entrar", width="stretch")
+    if not entrar:
         return
-
     match = df_al[df_al["ID"].str.strip().str.upper() == matricula.upper()]
-    esperado = pin_de(match.iloc[0]) if not match.empty else ""
-    valido = bool(esperado) and hmac.compare_digest(solo_digitos(pin).encode(), esperado.encode())
-    if not valido:
-        st.session_state["al_intentos"] = st.session_state.get("al_intentos", 0) + 1
-        if st.session_state["al_intentos"] >= MAX_INTENTOS:
-            st.session_state["al_bloqueo"] = time.time() + BLOQUEO_SEG
-            st.session_state["al_intentos"] = 0
-        st.warning("⚠️ ID o PIN incorrectos. Verifica tus datos o comunícate al estudio.")
+    esperado = pin_de(match.iloc[0]) if matricula and not match.empty else ""
+    if esperado and hmac.compare_digest(solo_digitos(pin).encode(), esperado.encode()):
+        st.session_state["al_intentos"] = 0
+        st.session_state["al_id"] = str(match.iloc[0]["ID"]).strip()
+        st.rerun()
+    st.session_state["al_intentos"] = st.session_state.get("al_intentos", 0) + 1
+    if st.session_state["al_intentos"] >= MAX_INTENTOS:
+        st.session_state["al_bloqueo"] = time.time() + BLOQUEO_SEG
+        st.session_state["al_intentos"] = 0
+    st.warning("⚠️ ID o PIN incorrectos. Verifica tus datos o comunícate al estudio.")
+
+
+def salir_alumna():
+    for k in ("al_id", "ultima_reserva", "por_confirmar"):
+        st.session_state.pop(k, None)
+
+
+def vista_alumna():
+    df_al = preparar_alumnas()
+    if df_al.empty or "ID" not in df_al.columns:
+        st.warning("⚠️ El sistema de matrículas se está configurando. Vuelve a intentarlo en un momento.")
         return
-    st.session_state["al_intentos"] = 0
+    id_al = st.session_state.get("al_id", "")
+    match = df_al[df_al["ID"].str.strip().str.upper() == id_al.upper()] if id_al else df_al.iloc[0:0]
+    if match.empty:
+        salir_alumna()
+        login_alumna(df_al)
+        return
 
     info = match.iloc[0]
-    nombre = info.get("Nombre", "Alumna")
-    id_al = str(info["ID"]).strip()
-    estado = info["Estado"]
-    restantes = parse_int(info.get("Clases_Restantes", ""))
-    vence = parse_fecha(info.get("Vencimiento", ""))
+    res = df_hoja("reservas")
+    secciones = ["Inicio", "Clases", "Logros", "Cuenta"]
+    seccion = st.radio("Sección", secciones, horizontal=True, label_visibility="collapsed", key="nav_al")
+    st.markdown("<div style='height:6px'></div>", unsafe_allow_html=True)
+    if seccion == "Inicio":
+        alumna_inicio(info, res)
+    elif seccion == "Clases":
+        alumna_clases(info, res)
+    elif seccion == "Logros":
+        alumna_logros(info, res, df_al)
+    else:
+        alumna_cuenta(info, match.index[0], res)
 
-    st.success(f"✨ ¡Hola, {nombre}!")
 
-    ur = st.session_state.get("ultima_reserva")
-    if ur and ur["id"] == id_al:
-        st.success(f"Reserva confirmada: {ur['fecha']} a las {ur['hora']} con {ur['instructora']}.")
-        numero = ""
-        try:
-            numero = str(st.secrets.get("whatsapp_estudio", "")).strip()
-        except Exception:
-            pass
-        if numero:
-            msg = (f"Hola, soy {nombre} ({id_al}). Confirmo mi clase del {ur['fecha']} "
-                   f"a las {ur['hora']} con {ur['instructora']}.")
-            st.link_button("📲 Enviar confirmación por WhatsApp", f"https://wa.me/{numero}?text={quote(msg)}", width="stretch")
+def aviso_paquete(info, con_pago=True):
+    """Explica por qué no puede reservar y le ofrece pagar ahí mismo."""
+    mensajes = {
+        "Pendiente": "Tienes un pago pendiente. Comunícate a recepción para activar tu paquete.",
+        "Vencida": "Tu paquete de clases está vencido. Comunícate a recepción para renovarlo.",
+        "Sin clases": "Ya usaste todas las clases de tu paquete. Comunícate a recepción para renovar.",
+    }
+    st.error(mensajes.get(info["Estado"], "Acceso denegado."))
+    if con_pago and pagos_activos():
+        with st.expander("💳 Pagar en línea", expanded=True):
+            pagos.seccion_pagar(str(info["ID"]).strip(), nombre=str(info["Nombre"]))
 
+
+def alumna_inicio(info, res):
+    id_al, nombre = str(info["ID"]).strip(), str(info["Nombre"])
+    primer = escape(nombre.split()[0]) if nombre.split() else "Alumna"
+    asistidas, por_marcar = asistencias_de(res, id_al, nombre)
+    fechas = [a[0] for a in asistidas]
+    r = rec.calcular_racha(fechas, por_marcar, hoy())
+    emoji, nom_nivel, faltan = rec.nivel(r["racha"])
+
+    if r["racha"] == 0:
+        sub = "Tu racha empieza con tu próxima clase."
+    elif r["esta_semana"]:
+        sub = "Ya cumpliste esta semana."
+    else:
+        sub = "Ven a una clase esta semana para sumar otra."
+    if faltan and r["racha"]:
+        sub += f" Te {'falta 1 semana' if faltan == 1 else f'faltan {faltan} semanas'} para el siguiente nivel."
+    html(f"<div style='background:{GUINDA};border-radius:20px;padding:22px;margin-bottom:14px;box-shadow:0 8px 18px rgba(74,21,37,0.25);'>"
+         f"<p style='margin:0;font-size:0.95rem;color:{CREMA_OSCURO} !important;'>Hola, {primer}</p>"
+         f"<div style='display:flex;align-items:center;gap:14px;margin-top:8px;'><div style='font-size:2.4rem;line-height:1;'>{emoji}</div>"
+         f"<div><p style='margin:0;font-size:1.5rem;font-weight:800;line-height:1.2;color:#FFFFFF !important;'>"
+         f"{r['racha']} {'semana' if r['racha'] == 1 else 'semanas'} de racha</p>"
+         f"<p style='margin:2px 0 0 0;font-size:0.8rem;color:{CREMA_OSCURO} !important;'>Nivel {nom_nivel}</p></div></div>"
+         f"<p style='margin:12px 0 0 0;font-size:0.82rem;color:{CREMA_OSCURO} !important;'>{sub}</p></div>")
+
+    restantes, vence = parse_int(info.get("Clases_Restantes", "")), parse_fecha(info.get("Vencimiento", ""))
     html(mini_cards([
         ("CLASES RESTANTES", restantes if restantes is not None else "—"),
         ("VENCE", vence.strftime("%d/%m/%Y") if vence else "—"),
-        ("ESTATUS", estado),
+        ("ESTE MES", rec.clases_del_mes(fechas, hoy())),
     ]))
+    if info["Estado"] != "Activa":
+        aviso_paquete(info)
+    boton_confirmar_whatsapp(id_al, nombre)
+    mis_proximas(id_al, nombre, res)
 
-    res = df_hoja("reservas")
 
-    # Mis reservas
+def boton_confirmar_whatsapp(id_al, nombre):
+    ur = st.session_state.get("ultima_reserva")
+    if not ur or ur["id"] != id_al:
+        return
+    st.success(f"Reserva confirmada: {ur['fecha']} a las {ur['hora']} con {ur['instructora']}.")
+    try:
+        numero = str(st.secrets.get("whatsapp_estudio", "")).strip()
+    except Exception:
+        numero = ""
+    if numero:
+        msg = (f"Hola, soy {nombre} ({id_al}). Confirmo mi clase del {ur['fecha']} "
+               f"a las {ur['hora']} con {ur['instructora']}.")
+        st.link_button("📲 Enviar confirmación por WhatsApp", f"https://wa.me/{numero}?text={quote(msg)}", width="stretch")
+
+
+def mis_proximas(id_al, nombre, res):
     proximas = []
     mias = reservas_de(res, id_al, nombre)
     if not mias.empty:
-        for idx, r in mias[mias["Estatus"] == "Confirmada"].iterrows():
+        for idx, r in mias[mias["Estatus"].isin(["Confirmada", "En espera"])].iterrows():
             dt = slot_dt(r["Fecha"], r["Hora"])
             if dt and dt >= ahora():
                 proximas.append((dt, idx, r))
@@ -631,97 +832,197 @@ def vista_alumna():
 
     html(titulo("MIS PRÓXIMAS CLASES"))
     if not proximas:
-        st.caption("Aún no tienes clases agendadas.")
+        st.caption("Aún no tienes clases agendadas. Aparta la tuya en la sección Clases.")
     for dt, idx, r in proximas:
-        puede = dt - ahora() >= timedelta(hours=HORAS_MIN_CANCELAR)
+        espera = r["Estatus"] == "En espera"
+        extra = ""
+        if espera:
+            lugar = list(en_espera(res, r["Fecha"], r["Hora"], r["Instructor"]).index).index(idx) + 1
+            extra = f" · Lugar {lugar} en la lista"
+        elif r.get("Origen", ""):
+            extra = " · Entraste desde la lista de espera"
         html(tarjeta(
-            f"<p style='margin:0;font-weight:700;color:#1A1817 !important;'>{dt.strftime('%d/%m/%Y')} · {escape(r['Hora'])}</p>"
-            f"<p style='margin:0;font-size:0.8rem;color:{TEXTO_SUAVE} !important;'>Con {escape(r['Instructor'])}</p>"))
-        if puede:
+            f"<div style='display:flex;justify-content:space-between;align-items:center;gap:10px;'>"
+            f"<div><p style='margin:0;font-weight:700;color:#1A1817 !important;'>{fecha_larga(dt.date())}, {escape(r['Hora'])}</p>"
+            f"<p style='margin:0;font-size:0.8rem;color:{TEXTO_SUAVE} !important;'>Con {escape(r['Instructor'])}{extra}</p></div>"
+            f"{badge('En espera') if espera else ''}</div>"))
+        if espera:
+            if st.button("Salir de la lista de espera", key=f"cx_{idx}", width="stretch"):
+                actualizar_celdas("reservas", idx + 2, {"Estatus": "Cancelada"})
+                terminar("Saliste de la lista de espera.")
+        elif dt - ahora() >= timedelta(hours=HORAS_MIN_CANCELAR):
             if st.button("Cancelar esta clase", key=f"cx_{idx}", width="stretch"):
                 actualizar_celdas("reservas", idx + 2, {"Estatus": "Cancelada"})
                 ajustar_clases(id_al, nombre, +1)
-                terminar("Clase cancelada. Tu lugar ha sido liberado y tu clase reintegrada.")
+                avanzar_espera(r["Fecha"], r["Hora"], r["Instructor"])
+                st.session_state.pop("ultima_reserva", None)
+                terminar("Clase cancelada. Tu clase regresó a tu paquete.")
         else:
             st.caption(f"Solo se puede cancelar con {HORAS_MIN_CANCELAR} horas de anticipación.")
 
-    # Pagar en línea (va antes de "Agendar" para que también la vean las alumnas
-    # con pago pendiente o paquete vencido, que no pueden agendar)
-    if pagos_activos():
-        with st.expander("💳 Pagar en línea", expanded=estado != "Activa"):
-            pagos.seccion_pagar(id_al, nombre=str(nombre))
 
-    # Agendar
-    if estado != "Activa":
-        mensajes = {
-            "Pendiente": "❌ Tienes un pago pendiente. Comunícate a recepción para activar tu paquete.",
-            "Vencida": "❌ Tu paquete de clases está VENCIDO. Comunícate a recepción para renovarlo.",
-            "Sin clases": "❌ Ya usaste todas las clases de tu paquete. Comunícate a recepción para renovar.",
-        }
-        extra = " También puedes pagar en línea en «💳 Pagar en línea», aquí arriba." if pagos_activos() else ""
-        st.error(mensajes.get(estado, "Acceso denegado.") + extra)
+def alumna_clases(info, res):
+    id_al, nombre = str(info["ID"]).strip(), str(info["Nombre"])
+    if info["Estado"] != "Activa":
+        aviso_paquete(info)
         return
+    boton_confirmar_whatsapp(id_al, nombre)
 
-    html(titulo("AGENDAR NUEVA CLASE"))
-    fecha = st.date_input("Fecha de la clase", value=hoy(), min_value=hoy(),
-                          max_value=hoy() + timedelta(days=DIAS_ADELANTE))
-    instructora = st.selectbox("Instructora", INSTRUCTORAS)
+    ultimo = hoy() + timedelta(days=DIAS_ADELANTE)
+    inicios = [hoy() + timedelta(days=7 * i) for i in range(DIAS_ADELANTE // 7 + 1)]
+    c1, c2 = st.columns(2)
+    inicio = c1.selectbox("Semana", inicios, format_func=lambda d: "Próximos 7 días" if d == hoy()
+                          else f"Desde el {d.day} de {MESES[d.month - 1]}")
+    quien = c2.selectbox("Instructora", ["Todas"] + INSTRUCTORAS)
+    dias = [d for d in (inicio + timedelta(days=i) for i in range(7)) if d <= ultimo]
+    with st.container(key="tira_dias"):
+        fecha = st.radio("Día", dias, horizontal=True, label_visibility="collapsed", key=f"dia_{inicio}",
+                         format_func=lambda d: f"{DIAS[d.weekday()]} {d.day}")
 
-    horas_validas = [h for h in HORARIOS if slot_dt(str(fecha), h) and slot_dt(str(fecha), h) > ahora()]
-    if not horas_validas:
+    html(titulo(fecha_larga(fecha).upper()))
+    horas = [h for h in HORARIOS if slot_dt(str(fecha), h) > ahora()]
+    if not horas:
         st.info("Ya no hay horarios disponibles para ese día. Elige otra fecha.")
         return
-
-    def etiqueta(h):
-        lugares = CUPO_MAX - ocupacion(res, fecha, h, instructora)
-        return f"{h} · LLENO" if lugares <= 0 else f"{h} · quedan {lugares} lugares"
-
-    horario = st.selectbox("Horario", horas_validas, format_func=etiqueta)
-    lleno = CUPO_MAX - ocupacion(res, fecha, horario, instructora) <= 0
-    if lleno:
-        st.warning("Esa clase está llena. Elige otro horario o instructora.")
-
-    if st.button("Confirmar Reserva", width="stretch", disabled=lleno):
-        refrescar()
-        res = df_hoja("reservas")
-        mias = reservas_de(res, id_al, nombre)
-        ya = (not mias.empty) and ((mias["Fecha"] == str(fecha)) & (mias["Hora"] == horario) &
-                                   (mias["Estatus"] == "Confirmada")).any()
-
-        if ya:
-            st.error("Ya tienes una clase agendada a esa misma hora.")
-        elif ocupacion(res, fecha, horario, instructora) >= CUPO_MAX:
-            st.error("Lo sentimos, alguien tomó el último lugar. Elige otro horario.")
-        elif restantes is not None and restantes <= 0:
-            st.error("No cuentas con clases disponibles para agendar.")
-        else:
-            fila = fila_por_header("reservas", {
-                "Fecha": str(fecha), "Hora": horario, "Alumna": nombre, "Instructor": instructora,
-                "Estatus": "Confirmada", "Timestamp": ahora().strftime("%Y-%m-%d %H:%M:%S"),
-                "ID_Alumna": id_al, "Asistencia": "", "Pago_Registrado": ""})
-            hojas()["reservas"].append_row(fila, value_input_option="RAW")
-
-            # Verificación posterior: si dos alumnas reservaron al mismo tiempo, gana quien
-            # quedó primero en la hoja; la otra reserva se cancela automáticamente.
-            refrescar()
-            res2 = df_hoja("reservas")
-            mismo = res2[(res2["Fecha"] == str(fecha)) & (res2["Hora"] == horario) &
-                         (res2["Instructor"] == instructora) & (res2["Estatus"] == "Confirmada")]
-            propias = mismo[mismo["ID_Alumna"].str.strip().str.upper() == id_al.upper()]
-            pos_mia = propias.index[-1] if not propias.empty else None
-            lugar = (list(mismo.index).index(pos_mia) + 1) if pos_mia is not None else 0
-
-            if lugar > CUPO_MAX:
-                actualizar_celdas("reservas", pos_mia + 2, {"Estatus": "Cancelada"})
-                refrescar()
-                st.error("Lo sentimos, alguien tomó el último lugar al mismo tiempo. "
-                         "No se te descontó ninguna clase. Elige otro horario.")
+    instructoras = INSTRUCTORAS if quien == "Todas" else [quien]
+    for h in horas:
+        dt = slot_dt(str(fecha), h)
+        html(f"<p style='margin:12px 0 2px 0;font-weight:800;color:{GUINDA} !important;'>{h}</p>")
+        for instr in instructoras:
+            lugares = max(0, CUPO_MAX - ocupacion(res, fecha, h, instr))
+            mias = reservas_de(res, id_al, nombre)
+            if not mias.empty:
+                mias = mias[(mias["Fecha"] == str(fecha)) & (mias["Hora"] == h) & (mias["Instructor"] == instr) &
+                            mias["Estatus"].isin(["Confirmada", "En espera"])]
+            clave = f"{fecha}_{h}_{instr}"
+            limpia = re.sub(r"\W", "", clave)
+            fila = st.container(key=f"fila_cl_{limpia}")
+            izq, der = fila.columns([3, 2])
+            if lugares == 0:
+                n = len(en_espera(res, fecha, h, instr))
+                detalle = "Clase llena" + (f" · {n} en espera" if n else "")
             else:
-                # Descuento inmediato de clase
-                ajustar_clases(id_al, nombre, -1)
-                st.session_state["ultima_reserva"] = {
-                    "id": id_al, "fecha": fecha.strftime("%d/%m/%Y"), "hora": horario, "instructora": instructora}
-                terminar("¡Clase agendada con éxito!")
+                detalle = "Queda 1 lugar" if lugares == 1 else f"Quedan {lugares} lugares"
+            izq.markdown(f"<p style='margin:0;font-weight:600;color:#1A1817 !important;'>{escape(instr)}</p>"
+                         f"<p style='margin:0;font-size:0.76rem;color:{ROJO if lugares <= 2 else TEXTO_SUAVE} !important;'>{detalle}</p>",
+                         unsafe_allow_html=True)
+            if not mias.empty:
+                der.button("En espera" if mias.iloc[0]["Estatus"] == "En espera" else "Reservada ✓",
+                           key=f"b_{limpia}", disabled=True, width="stretch")
+                continue
+            if lugares == 0 and dt - ahora() < timedelta(hours=HORAS_MIN_ESPERA):
+                der.button("Llena", key=f"b_{limpia}", disabled=True, width="stretch")
+                continue
+            confirmando = st.session_state.get("por_confirmar") == clave
+            texto = "Confirmar" if confirmando else ("Lista de espera" if lugares == 0 else "Reservar")
+            if der.button(texto, key=f"b_{limpia}", width="stretch", type="primary" if confirmando else "secondary"):
+                if not confirmando:
+                    st.session_state["por_confirmar"] = clave
+                    st.rerun()
+                st.session_state.pop("por_confirmar", None)
+                ok, msg = reservar(id_al, nombre, fecha, h, instr)
+                if not ok:
+                    st.error(msg)
+                else:
+                    if "espera" not in msg:
+                        st.session_state["ultima_reserva"] = {
+                            "id": id_al, "fecha": fecha.strftime("%d/%m/%Y"), "hora": h, "instructora": instr}
+                    terminar(msg)
+            if confirmando and lugares and dt - ahora() < timedelta(hours=HORAS_MIN_CANCELAR):
+                st.caption(f"Faltan menos de {HORAS_MIN_CANCELAR} horas: si confirmas, ya no podrás cancelarla.")
+
+
+def alumna_logros(info, res, df_al):
+    id_al, nombre = str(info["ID"]).strip(), str(info["Nombre"])
+    asistidas, por_marcar = asistencias_de(res, id_al, nombre)
+    fechas = [a[0] for a in asistidas]
+    r = rec.calcular_racha(fechas, por_marcar, hoy())
+
+    html(titulo(f"RETO DE {MESES[hoy().month - 1].upper()}"))
+    mes = rec.clases_del_mes(fechas, hoy())
+    falta = rec.META_RETO - mes
+    texto = "¡Reto cumplido!" if falta <= 0 else ("Te falta 1 clase" if falta == 1 else f"Te faltan {falta} clases")
+    html(tarjeta(f"<div style='display:flex;justify-content:space-between;'><p style='margin:0;font-weight:700;color:#1A1817 !important;'>"
+                 f"{rec.META_RETO} clases en el mes</p><p style='margin:0;font-weight:800;color:{GUINDA} !important;'>{mes}/{rec.META_RETO}</p></div>"
+                 f"{barra_ocupacion(mes, rec.META_RETO)}<p style='margin:8px 0 0 0;font-size:0.8rem;color:{TEXTO_SUAVE} !important;'>{texto}</p>"))
+
+    html(titulo("MI CONSTANCIA"))
+    html(mini_cards([("RACHA", f"{r['racha']} sem"), ("MEJOR RACHA", f"{r['mejor']} sem"), ("CLASES TOTALES", len(fechas))]))
+    html(tarjeta(barras_semanas(rec.por_semana(fechas, hoy()))))
+    st.caption(f"Cada {rec.SEMANAS_POR_DESCANSO} semanas de racha ganas un descanso: si una semana no puedes venir, tu racha sigue. "
+               + ("Tienes 1 descanso guardado." if r["descansos"] == 1 else f"Tienes {r['descansos']} descansos guardados."))
+
+    html(titulo("INSIGNIAS"))
+    cajas = ""
+    for emoji, nom, avance, meta in rec.insignias(asistidas, r["mejor"], INSTRUCTORAS):
+        lograda = avance >= meta
+        cajas += (f"<div style='background:{'#FFFFFF' if lograda else CREMA_OSCURO};border:1px solid {ROSA_PALO if lograda else BORDE};"
+                  f"border-radius:16px;padding:12px;display:flex;align-items:center;gap:10px;'>"
+                  f"<div style='font-size:1.5rem;{'' if lograda else 'filter:grayscale(1);opacity:0.45;'}'>{emoji}</div>"
+                  f"<div><p style='margin:0;font-size:0.8rem;font-weight:700;line-height:1.25;color:{GUINDA if lograda else TEXTO_SUAVE} !important;'>{nom}</p>"
+                  f"<p style='margin:0;font-size:0.72rem;color:{TEXTO_SUAVE} !important;'>{'Lograda' if lograda else f'{avance} de {meta}'}</p></div></div>")
+    html(f"<div style='display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px;'>{cajas}</div>")
+
+    html(titulo(f"TABLA DE {MESES[hoy().month - 1].upper()}"))
+    tabla = []
+    for _, a in df_al.iterrows():
+        if str(a.get("En_Tabla", "")).strip().lower() == "no":
+            continue
+        ida = str(a["ID"]).strip()
+        n = rec.clases_del_mes([x[0] for x in asistencias_de(res, ida, str(a["Nombre"]))[0]], hoy())
+        if n:
+            tabla.append((n, rec.nombre_corto(a["Nombre"]), ida.upper() == id_al.upper()))
+    if not tabla:
+        st.caption("La tabla se llena con la primera asistencia del mes.")
+    tabla.sort(key=lambda t: (-t[0], t[1]))
+    filas = ""
+    for n, nom, soy in tabla:
+        lugar = 1 + sum(1 for t in tabla if t[0] > n)  # empates comparten lugar
+        if lugar > 5 and not soy:
+            continue
+        filas += (f"<div style='display:flex;align-items:center;gap:12px;padding:9px 10px;border-radius:10px;"
+                  f"{f'background:{CREMA_OSCURO};' if soy else ''}'><span style='width:24px;font-weight:800;color:{GUINDA};'>{lugar}</span>"
+                  f"<span style='flex:1;font-weight:{700 if soy else 500};color:{TEXTO};'>{escape(nom)}{' (tú)' if soy else ''}</span>"
+                  f"<span style='font-size:0.82rem;color:{TEXTO_SUAVE};'>{n} {'clase' if n == 1 else 'clases'}</span></div>")
+    if filas:
+        html(tarjeta(filas))
+
+
+def alumna_cuenta(info, idx, res):
+    id_al, nombre = str(info["ID"]).strip(), str(info["Nombre"])
+    restantes, vence = parse_int(info.get("Clases_Restantes", "")), parse_fecha(info.get("Vencimiento", ""))
+    html(tarjeta(
+        f"<div style='display:flex;justify-content:space-between;align-items:center;gap:10px;'>"
+        f"<div><p style='margin:0;font-weight:700;font-size:1.05rem;color:#1A1817 !important;'>{escape(nombre)}</p>"
+        f"<p style='margin:0;font-size:0.8rem;color:{TEXTO_SUAVE} !important;'>{escape(id_al)} · {escape(str(info.get('Paquete', '')) or 'Sin paquete')}</p>"
+        f"<p style='margin:0;font-size:0.8rem;color:{TEXTO_SUAVE} !important;'>Clases: {restantes if restantes is not None else '—'} · "
+        f"Vence: {vence.strftime('%d/%m/%Y') if vence else '—'}</p></div>{badge(info['Estado'])}</div>"))
+    if info["Estado"] != "Activa":
+        aviso_paquete(info)
+    elif pagos_activos():
+        with st.expander("💳 Pagar en línea"):
+            pagos.seccion_pagar(id_al, nombre=nombre)
+
+    visible = str(info.get("En_Tabla", "")).strip().lower() != "no"
+    nuevo = st.toggle("Aparecer en la tabla del mes", value=visible,
+                      help="Las demás alumnas ven tu primer nombre, tu inicial y tus clases del mes.")
+    if nuevo != visible:
+        actualizar_celdas("alumnas", idx + 2, {"En_Tabla": "Sí" if nuevo else "No"})
+        terminar("Listo, cambio guardado.")
+
+    html(titulo("MIS ÚLTIMAS CLASES"))
+    asistidas, _ = asistencias_de(res, id_al, nombre)
+    if not asistidas:
+        st.caption("Aquí verás las clases a las que has asistido.")
+    else:
+        ultimas = sorted(asistidas, key=lambda a: (a[0], hora_a_time(a[1])), reverse=True)[:8]
+        html(tarjeta("".join(
+            f"<div style='display:flex;justify-content:space-between;padding:6px 0;font-size:0.88rem;color:{TEXTO};'>"
+            f"<span>{fecha_larga(f)}, {escape(h)}</span><span style='color:{TEXTO_SUAVE};'>{escape(i)}</span></div>"
+            for f, h, i in ultimas)))
+    if st.button("Cerrar sesión", width="stretch"):
+        salir_alumna()
+        st.rerun()
 
 
 # ------------------------------------------------------------------
@@ -751,6 +1052,8 @@ def tab_inicio(fin, al, res):
 <p style="margin:0;font-size:0.95rem;color:#A5D6A7 !important;font-weight:bold;">+${total_ing:,.2f}</p>
 <p style="margin:8px 0 0 0;font-size:0.75rem;color:{CREMA_OSCURO} !important;">Gastos</p>
 <p style="margin:0;font-size:0.95rem;color:#EF9A9A !important;font-weight:bold;">-${total_gas:,.2f}</p></div></div>""")
+
+    semana_estudio(al, res)
 
     alertas = []
     if not al.empty:
@@ -797,14 +1100,85 @@ def tab_inicio(fin, al, res):
         st.info("No hay movimientos registrados.")
 
 
-def tab_asistencia(res):
+def semana_estudio(al, res):
+    """Reservas por semana, ocupación y alumnas que se están alejando."""
+    if res.empty:
+        return
+    conf = res[res["Estatus"] == "Confirmada"].copy()
+    conf["F"] = conf["Fecha"].map(parse_fecha)
+    conf = conf[conf["F"].notna()]
+    ini = rec.lunes(hoy())
+    sem = conf[(conf["F"] >= ini) & (conf["F"] < ini + timedelta(days=7))]
+    clases = sem.groupby(["Fecha", "Hora", "Instructor"]).ngroups if len(sem) else 0
+    ocup = f"{len(sem) / (clases * CUPO_MAX):.0%}" if clases else "—"
+    html(titulo("LA SEMANA EN EL ESTUDIO"))
+    html(mini_cards([("RESERVAS", len(sem)), ("CLASES CON GENTE", clases), ("OCUPACIÓN", ocup)]))
+    html(tarjeta(f"<p style='margin:0 0 6px 0;font-size:0.8rem;font-weight:700;color:{GUINDA} !important;'>Reservas por semana</p>"
+                 + barras_semanas(rec.por_semana(list(conf["F"]), hoy(), 8))))
+
+    lejos = []
+    for _, a in al.iterrows():
+        if a["Estado"] != "Activa":
+            continue
+        mias = reservas_de(conf, str(a["ID"]).strip(), str(a["Nombre"]))
+        if mias.empty or (mias["F"] >= hoy()).any():
+            continue  # nunca ha reservado, o ya tiene clase próxima
+        # Una clase pasada sin marcar cuenta como visita, para no alarmar de más
+        vino = mias[mias["Asistencia"] != "No asistió"]
+        dias = (hoy() - (vino["F"].max() if not vino.empty else mias["F"].min())).days
+        if dias >= DIAS_SIN_VENIR:
+            lejos.append((dias, a))
+    if not lejos:
+        return
+    lejos.sort(key=lambda x: -x[0])
+    html(titulo("HACE TIEMPO QUE NO VIENEN"))
+    for dias, a in lejos[:6]:
+        nom = str(a["Nombre"])
+        fila = st.container(key=f"fila_lejos_{re.sub(r'[^A-Za-z0-9]', '', str(a['ID']))}")
+        izq, der = fila.columns([3, 2])
+        izq.markdown(f"<p style='margin:0;font-weight:700;color:#1A1817 !important;'>{escape(nom)}</p>"
+                     f"<p style='margin:0;font-size:0.76rem;color:{TEXTO_SUAVE} !important;'>{dias} días sin venir</p>",
+                     unsafe_allow_html=True)
+        link = link_whatsapp(a.get("Telefono", ""), f"Hola {nom.split()[0]}, te extrañamos en Sttoica Studio. "
+                             "¿Te aparto un lugar esta semana?")
+        if link:
+            der.link_button("Escribirle", link, width="stretch")
+
+
+def avisos_espera(al, res):
+    """Alumnas que entraron desde la lista de espera y todavía no saben."""
+    if res.empty or "Origen" not in res.columns:
+        return
+    pend = [(i, r) for i, r in res[(res["Origen"] == "Por avisar") & (res["Estatus"] == "Confirmada")].iterrows()
+            if (slot_dt(r["Fecha"], r["Hora"]) or ahora()) > ahora()]
+    if not pend:
+        return
+    html(titulo("ENTRARON DESDE LA LISTA DE ESPERA"))
+    for idx, r in pend:
+        m = al[al["ID"].str.strip().str.upper() == r["ID_Alumna"].strip().upper()]
+        cuando = f"{fecha_larga(parse_fecha(r['Fecha']))}, {r['Hora']}"
+        html(tarjeta(f"<p style='margin:0;font-weight:700;color:#1A1817 !important;'>{escape(r['Alumna'])}</p>"
+                     f"<p style='margin:0;font-size:0.8rem;color:{TEXTO_SUAVE} !important;'>{cuando} con {escape(r['Instructor'])}</p>"))
+        c1, c2 = st.columns(2)
+        link = link_whatsapp(m.iloc[0].get("Telefono", ""), f"Hola {r['Alumna'].split()[0]}, se liberó un lugar y ya estás dentro: "
+                             f"{cuando} con {r['Instructor']}. Si no puedes venir, cancélala en la app con "
+                             f"{HORAS_MIN_CANCELAR} horas de anticipación.") if not m.empty else None
+        if link:
+            c1.link_button("📲 Avisarle", link, width="stretch")
+        if c2.button("Ya le avisé", key=f"avis_{idx}", width="stretch"):
+            actualizar_celdas("reservas", idx + 2, {"Origen": "Avisada"})
+            terminar("Aviso marcado.")
+
+
+def tab_asistencia(al, res):
+    avisos_espera(al, res)
     html(titulo("CONTROL DE ASISTENCIA Y RESERVAS"))
     fecha = st.date_input("Ver clases del día:", value=hoy(), key="filtro_fecha")
     if res.empty:
         st.info("Aún no hay reservas registradas en el sistema.")
         return
 
-    dia = res[(res["Fecha"] == str(fecha)) & (res["Estatus"] != "Cancelada")]
+    dia = res[(res["Fecha"] == str(fecha)) & ~res["Estatus"].isin(["Cancelada", "En espera"])]
     if dia.empty:
         st.info("No hay reservas para este día.")
         return
@@ -815,10 +1189,11 @@ def tab_asistencia(res):
 
     grupos = sorted(dia.groupby(["Hora", "Instructor"]), key=lambda g: (hora_a_time(g[0][0]), g[0][1]))
     for (hora, instr), g in grupos:
+        esperan = len(en_espera(res, fecha, hora, instr))
         html(tarjeta(
             f"<div style='display:flex;justify-content:space-between;align-items:center;'>"
             f"<p style='margin:0;font-weight:700;color:{GUINDA} !important;'>{escape(hora)} · {escape(instr)}</p>"
-            f"<p style='margin:0;font-size:0.8rem;color:{TEXTO_SUAVE} !important;'>{len(g)}/{CUPO_MAX} lugares</p></div>"
+            f"<p style='margin:0;font-size:0.8rem;color:{TEXTO_SUAVE} !important;'>{len(g)}/{CUPO_MAX} lugares{f' · {esperan} en espera' if esperan else ''}</p></div>"
             f"{barra_ocupacion(len(g), CUPO_MAX)}"))
 
         for idx, r in g.iterrows():
@@ -836,7 +1211,8 @@ def tab_asistencia(res):
             if c4.button("🚫", key=f"cx_adm_{idx}", help="Cancelar reserva"):
                 actualizar_celdas("reservas", idx + 2, {"Estatus": "Cancelada"})
                 ajustar_clases(r["ID_Alumna"], r["Alumna"], +1)
-                terminar("Reserva cancelada.")
+                entro = avanzar_espera(r["Fecha"], r["Hora"], r["Instructor"])
+                terminar("Reserva cancelada." + (f" Entró {', '.join(entro)} desde la lista de espera." if entro else ""))
 
     st.markdown("<br>", unsafe_allow_html=True)
     st.caption("Al registrar sueldos se paga una vez por clase: $300 si asistió alguien, $200 si nadie asistió.")
@@ -1037,7 +1413,7 @@ def tab_datos(fin, res):
             seccion("Pagos acumulados por personal", personal.groupby("Instructor")["Monto_Num"].sum(), ROSA_PALO)
 
     if not res.empty:
-        conf = res[res["Estatus"] != "Cancelada"]
+        conf = res[~res["Estatus"].isin(["Cancelada", "En espera"])]
         if periodo != "Todos":
             conf = conf[conf["Fecha"].str[:7] == periodo]
         if not conf.empty:
@@ -1073,7 +1449,7 @@ def vista_admin():
     if seccion == secciones[0]:
         tab_inicio(fin, al, res)
     elif seccion == secciones[1]:
-        tab_asistencia(res)
+        tab_asistencia(al, res)
     elif seccion == secciones[2]:
         tab_alumnas(al)
     elif seccion == secciones[3]:
@@ -1111,8 +1487,10 @@ try:
     if modo == "Soy Alumna":
         st.session_state["admin_ok"] = False  # al salir del modo admin, se vuelve a pedir contraseña
         vista_alumna()
-    elif acceso_admin():
-        vista_admin()
+    else:
+        salir_alumna()
+        if acceso_admin():
+            vista_admin()
 
 except Exception as e:
     st.error(f"Error de conexión: {e}")
