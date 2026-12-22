@@ -17,6 +17,11 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 ANCHO, ALTO = 1080, 1920
 GUINDA, CREMA, ROSA = "#4A1525", "#F8F6F0", "#E7BBC5"
 GUINDA_SUAVE, GRIS_ROSA, LINEA = "#6E4450", "#7D5F67", "#8A4A5B"
+
+# Frase según las clases del mes: (desde cuántas clases, emoji, frase). Puedes cambiar números y frases.
+# Si cambias un emoji, hay que agregarlo también a EmojisSttoica.ttf, que solo trae estos cinco.
+FRASES = [(1, "🌱", "En marcha"), (4, "✨", "Entusiasta"), (7, "💪", "Constante"),
+          (10, "🔥", "Imparable"), (14, "👑", "Legendaria")]
 CARPETA = Path(__file__).parent
 MAX_PIXELES = 60_000_000  # fotos más grandes que esto no se abren, para no saturar la app
 
@@ -35,6 +40,11 @@ def _titular(tam: int):
         return ImageFont.truetype(str(CARPETA / "Marcellus-Regular.ttf"), tam)
     except Exception:
         return _sans(tam)
+
+
+def frase_del_mes(clases: int):
+    """(emoji, frase) que le toca por sus clases del mes."""
+    return next(((e, f) for desde, e, f in reversed(FRASES) if clases >= desde), FRASES[0][1:])
 
 
 def _ajustar(d, texto, hacer_fuente, tam, ancho):
@@ -60,7 +70,7 @@ def _png(img) -> bytes:
     return salida.getvalue()
 
 
-def calendario_png(nombre: str, anio: int, mes: int, nombre_mes: str, fechas: list, meta: int) -> bytes:
+def calendario_png(nombre: str, anio: int, mes: int, nombre_mes: str, fechas: list) -> bytes:
     """fechas: una por cada clase a la que asistió (si vino dos veces en un día, la fecha se repite)."""
     img = Image.new("RGB", (ANCHO, ALTO), CREMA)
     d = ImageDraw.Draw(img)
@@ -98,8 +108,12 @@ def calendario_png(nombre: str, anio: int, mes: int, nombre_mes: str, fechas: li
     x = 82 + d.textlength(str(n), font=f) + 22
     d.text((x, 1504), "clase" if n == 1 else "clases", font=_sans(50, 600), fill=GUINDA, anchor="ls")
     d.text((x, 1562), "este mes", font=_sans(50, 600), fill=GUINDA, anchor="ls")
-    d.text((990, 1508), f"Reto de {meta} clases", font=_sans(40), fill=GUINDA_SUAVE, anchor="rs")
-    d.text((990, 1562), "¡Cumplido!" if n >= meta else f"{n} de {meta}", font=_sans(40, 800), fill=GUINDA, anchor="rs")
+    emoji, frase = frase_del_mes(n)
+    try:  # emoji de un solo color, en guinda como el resto de la tarjeta
+        d.text((990 - d.textlength(frase, font=_sans(56, 800)) / 2, 1470), emoji, font=ImageFont.truetype(str(CARPETA / "EmojisSttoica.ttf"), 112), fill=GUINDA, anchor="ms")
+    except Exception:
+        pass  # sin el archivo de emojis, sale solo la frase
+    d.text((990, 1562), frase, font=_sans(56, 800), fill=GUINDA, anchor="rs")
     _marca(d, 90, 1660, 40, GUINDA)
     return _png(img)
 

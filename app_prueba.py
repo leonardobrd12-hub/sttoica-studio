@@ -1105,7 +1105,7 @@ def compartir_logros(nombre, asistidas, racha):
     if cual == "Mi mes":
         meses = sorted({(f.year, f.month) for f in fechas}, reverse=True)
         anio, mes = st.selectbox("Mes", meses, format_func=lambda m: f"{MESES[m[1] - 1].capitalize()} {m[0]}", key="tarjeta_mes")
-        img = tarjetas.calendario_png(primer, anio, mes, MESES[mes - 1], fechas, rec.META_RETO)
+        img = tarjetas.calendario_png(primer, anio, mes, MESES[mes - 1], fechas)
         mostrar_tarjeta(img, f"sttoica_{MESES[mes - 1]}_{anio}.png", "image/png")
         return
 
