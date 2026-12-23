@@ -20,6 +20,8 @@ por eso se usa la conciliación en lugar de notification_url.
 Solo usa `requests` (sin el SDK de Mercado Pago), así no hay que instalar nada extra.
 """
 
+import logging
+import threading
 import time
 import uuid
 from datetime import datetime
@@ -27,7 +29,9 @@ from datetime import datetime
 import requests
 import streamlit as st
 
-VERSION = 2  # app_prueba.py revisa este número para no quedarse con una versión vieja en memoria
+VERSION = 3  # app_prueba.py revisa este número para no quedarse con una versión vieja en memoria
+log = logging.getLogger("sttoica.pagos")
+_ANOTAR = threading.Lock()  # un pago se anota de uno en uno: así el regreso y la conciliación no lo activan dos veces
 API = "https://api.mercadopago.com"
 
 # Cada cuántos segundos, como máximo, se revisa Mercado Pago en busca de pagos sin anotar.
@@ -186,7 +190,7 @@ def _fila_de_pago(pago: dict, fecha: str) -> list:
 # ----------------------------------------------------------------------------
 # 3) Procesar el regreso desde Mercado Pago (llamar al inicio de la app)
 # ----------------------------------------------------------------------------
-def procesar_regreso(hoja_pagos, al_aprobar=None):
+def procesar_regreso(hoja_pagos, al_aprobar=None, por_detras=None):
     """
     Llama esto al principio de app_prueba.py, antes de dibujar las pestañas.
     `hoja_pagos` es la worksheet de gspread de la hoja "Pagos".
@@ -194,12 +198,13 @@ def procesar_regreso(hoja_pagos, al_aprobar=None):
     por pago, en el momento en que queda Aprobado (para activar el paquete, etc.).
 
     Además, después de revisar el regreso, corre la conciliación automática
-    (máximo una vez cada CONCILIAR_CADA_SEG segundos).
+    (máximo una vez cada CONCILIAR_CADA_SEG segundos). Con `por_detras(funcion, *args)` la conciliación
+    corre aparte y la alumna no la espera; el pago con el que ella regresa sí se confirma en ese momento.
     """
     try:
         _procesar_regreso_url(hoja_pagos, al_aprobar)
     finally:
-        conciliar_si_toca(hoja_pagos, al_aprobar)
+        conciliar_si_toca(hoja_pagos, al_aprobar, por_detras)
 
 
 def _procesar_regreso_url(hoja_pagos, al_aprobar=None):
@@ -210,8 +215,9 @@ def _procesar_regreso_url(hoja_pagos, al_aprobar=None):
 
     try:
         pago = consultar_pago(payment_id)
-    except Exception as e:
-        st.error(f"No pude verificar el pago: {e}")
+    except Exception:
+        log.exception("No se pudo verificar el pago %s", payment_id)
+        st.error("No pudimos verificar tu pago en este momento. Si ya pagaste, tu paquete se activará solo en unos minutos.")
         st.query_params.clear()
         return
 
@@ -223,8 +229,9 @@ def _procesar_regreso_url(hoja_pagos, al_aprobar=None):
         fila[6] = str(payment_id)
         try:
             recien_aprobado = _registrar(hoja_pagos, fila)
-        except Exception as e:
-            st.error(f"Tu pago se hizo, pero no pude anotarlo ({e}). "
+        except Exception:
+            log.exception("No se pudo anotar el pago %s", payment_id)
+            st.error("Tu pago se hizo, pero no pudimos anotarlo. "
                      f"Avisa al estudio con tu número de pago: {payment_id}")
             st.query_params.clear()
             return
@@ -254,17 +261,18 @@ def _registrar(hoja, fila: list) -> bool:
     quedó Aprobado (fila nueva aprobada, o una que estaba Pendiente y ya se aprobó).
     """
     payment_id, nuevo = fila[6], fila[7]
-    i = _fila_de(hoja, payment_id)
-    if i is None:
-        hoja.append_row(fila, value_input_option="USER_ENTERED")
-        return nuevo == "Aprobado"
-    anterior = hoja.cell(i, 8).value
-    if nuevo == "Aprobado" and anterior != "Aprobado":
-        hoja.update_cell(i, 8, nuevo)
-        if fila[4] != "":
-            hoja.update_cell(i, 5, fila[4])
-        return True
-    return False
+    with _ANOTAR:
+        i = _fila_de(hoja, payment_id)
+        if i is None:
+            hoja.append_row(fila, value_input_option="USER_ENTERED")
+            return nuevo == "Aprobado"
+        anterior = hoja.cell(i, 8).value
+        if nuevo == "Aprobado" and anterior != "Aprobado":
+            hoja.update_cell(i, 8, nuevo)
+            if fila[4] != "":
+                hoja.update_cell(i, 5, fila[4])
+            return True
+        return False
 
 
 def _avisar(al_aprobar, matricula, concepto, monto, neto, payment_id, mostrar=True) -> bool:
@@ -274,10 +282,11 @@ def _avisar(al_aprobar, matricula, concepto, monto, neto, payment_id, mostrar=Tr
     try:
         al_aprobar(matricula, concepto, monto, neto, str(payment_id))
         return True
-    except Exception as e:
+    except Exception:
+        log.exception("No se pudo activar el paquete del pago %s", payment_id)
         if mostrar:
             st.warning(f"El pago {payment_id} quedó registrado, pero no se pudo activar el paquete "
-                       f"automáticamente ({e}). Hay que activarlo a mano en Alumnas → Registrar pago.")
+                       f"automáticamente. Hay que activarlo a mano en Alumnas → Registrar pago.")
         return False
 
 
@@ -312,9 +321,10 @@ def conciliar(hoja_pagos, al_aprobar=None, dias: int = CONCILIAR_DIAS, mostrar=F
         fila = _fila_de_pago(pago, _fecha_pago_txt(pago))
         try:
             recien_aprobado = _registrar(hoja_pagos, fila)
-        except Exception as e:
+        except Exception:
+            log.exception("No se pudo anotar el pago %s", pid)
             if mostrar:
-                st.warning(f"No pude anotar el pago {pid}: {e}")
+                st.warning(f"No pude anotar el pago {pid}. Intenta de nuevo en unos minutos.")
             continue
         en_hoja[pid] = nuevo
         cambios += 1
@@ -324,16 +334,23 @@ def conciliar(hoja_pagos, al_aprobar=None, dias: int = CONCILIAR_DIAS, mostrar=F
     return cambios
 
 
-def conciliar_si_toca(hoja_pagos, al_aprobar=None):
+def conciliar_si_toca(hoja_pagos, al_aprobar=None, por_detras=None):
     """Corre la conciliación en silencio si ya pasó el tiempo mínimo desde la última vez."""
     ahora = time.time()
     if ahora - _ULTIMA_CONCILIACION["t"] < CONCILIAR_CADA_SEG:
         return
     _ULTIMA_CONCILIACION["t"] = ahora
+    if por_detras:
+        try:
+            _headers()  # se lee aquí para que falte lo que falte se note en la página y no en la tarea de atrás
+        except Exception:
+            return
+        por_detras(conciliar, hoja_pagos, al_aprobar)
+        return
     try:
         conciliar(hoja_pagos, al_aprobar, mostrar=False)
     except Exception:
-        pass  # nunca romper la app de la alumna por esto; se reintenta en la siguiente vuelta
+        log.exception("Falló la conciliación")  # nunca romper la app de la alumna por esto; se reintenta en la siguiente vuelta
 
 
 # ----------------------------------------------------------------------------
@@ -387,8 +404,9 @@ def seccion_pagar(matricula: str, nombre: str = "", correo: str = "", conceptos:
             url, _ = crear_link_pago(concepto, monto, matricula, nombre, correo,
                                      pase=crear_pase(matricula) if crear_pase else "")
             st.session_state[clave] = url
-        except Exception as e:
-            st.error(f"No se pudo crear el pago: {e}")
+        except Exception:
+            log.exception("No se pudo crear el pago")
+            st.error("No se pudo crear el pago. Intenta de nuevo en unos minutos o avísale al estudio.")
 
     if st.session_state.get(clave):
         st.link_button("Ir a pagar con Mercado Pago", st.session_state[clave],
@@ -408,8 +426,9 @@ def seccion_pagos_duena(hoja_pagos, al_aprobar=None):
             n += actualizar_pendientes(hoja_pagos, al_aprobar)
             _ULTIMA_CONCILIACION["t"] = time.time()
             st.success(f"{n} pago(s) anotado(s) o actualizado(s).")
-        except Exception as e:
-            st.error(f"No pude revisar Mercado Pago: {e}")
+        except Exception:
+            log.exception("No se pudo revisar Mercado Pago")
+            st.error("No pude revisar Mercado Pago. Intenta de nuevo en unos minutos.")
 
     filas = hoja_pagos.get_all_records()
     if not filas:

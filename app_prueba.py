@@ -1,35 +1,46 @@
 import base64
+import functools
 import hashlib
 import hmac
 import importlib
 import json
+import logging
+import math
 import re
 import secrets
-import threading
 import time
+from collections import Counter
 from datetime import datetime, date, timedelta, time as dtime
 from html import escape
 from pathlib import Path
 from urllib.parse import quote
 
 import altair as alt
-import gspread
 import pandas as pd
 import streamlit as st
 from google.oauth2.service_account import Credentials
-from gspread.utils import rowcol_to_a1
 
+import datos
+import historial
 import pagos
-if getattr(pagos, "VERSION", 0) != 2:  # quedó en memoria una versión vieja: se vuelve a leer el archivo
-    pagos = importlib.reload(pagos)
 import recompensas as rec
 
+
+def al_corriente(modulo, version: int):
+    """Streamlit puede quedarse con la versión anterior de un archivo en memoria; si pasa, lo vuelve a leer."""
+    return modulo if getattr(modulo, "VERSION", 0) == version else importlib.reload(modulo)
+
+
+datos = al_corriente(datos, 1)
+historial = al_corriente(historial, 1)
+pagos = al_corriente(pagos, 3)
 try:
     import tarjetas
-    if getattr(tarjetas, "VERSION", 0) != 6:  # quedó en memoria una versión vieja: se vuelve a leer el archivo
-        tarjetas = importlib.reload(tarjetas)
+    tarjetas = al_corriente(tarjetas, 7)
 except Exception:
     tarjetas = None  # si falta tarjetas.py la app funciona igual, solo sin la sección para compartir
+
+log = logging.getLogger("sttoica")
 
 try:
     from zoneinfo import ZoneInfo
@@ -55,6 +66,10 @@ HORAS_MIN_CANCELAR = 2
 HORAS_MIN_ESPERA = 4   # la lista de espera solo avanza si faltan al menos estas horas
 DIAS_SIN_VENIR = 14    # días sin asistir para avisarte que una alumna se está alejando
 DIAS_ADELANTE = 30
+
+# Espacio (px) entre el menú de la alumna y la orilla de abajo en el celular. Con 56 no lo tapa la marca
+# roja de Streamlit; cuando la app esté en un hosting de paga, sin esa marca, cámbialo a 10.
+SEPARACION_MENU = 56
 
 # Tarifas normales; cada instructora puede tener las suyas en Equipo
 TARIFAS = {
@@ -138,7 +153,7 @@ div[role="radiogroup"][role="radiogroup"] label:hover {{
 }}
 /* ocultar el circulito del radio */
 div[role="radiogroup"][role="radiogroup"] label div:not(:has(p)):not([data-testid="stMarkdownContainer"]),
-div[role="radiogroup"][role="radiogroup"] label span:not(:has(p)),
+div[role="radiogroup"][role="radiogroup"] label span:not(:has(p)):not(p span),
 div[role="radiogroup"][role="radiogroup"] label svg {{
     display: none !important; width: 0 !important; height: 0 !important;
     margin: 0 !important; padding: 0 !important; border: 0 !important;
@@ -183,6 +198,19 @@ div[role="radiogroup"][role="radiogroup"] label[aria-checked="true"] p {{
     white-space: normal !important; word-spacing: 100vw; font-size: 0.8rem !important;
 }}
 
+/* Lo que el navegador llena solo (ID y PIN guardados) usa los colores de la app, para que siempre se lea */
+input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:focus, input:-webkit-autofill:active {{
+    -webkit-box-shadow: 0 0 0 1000px {CREMA_OSCURO} inset !important; box-shadow: 0 0 0 1000px {CREMA_OSCURO} inset !important;
+    -webkit-text-fill-color: {TEXTO} !important; caret-color: {TEXTO} !important;
+}}
+
+/* MENÚ DE LA ALUMNA: el icono va junto al nombre */
+.st-key-nav_al p span {{
+    font-size: 1.2rem !important; width: 1em; overflow: hidden; display: inline-block; line-height: 1 !important;
+    vertical-align: middle !important; margin-right: 5px; color: inherit !important;
+}}
+.st-key-nav_al label:has(input:focus-visible) {{ outline: 3px solid {ROSA_PALO} !important; outline-offset: 2px; }}
+
 /* AJUSTES PARA CELULAR */
 @media (max-width: 480px) {{
     div.block-container {{ padding-left: 1rem !important; padding-right: 1rem !important; padding-top: 1rem !important; }}
@@ -193,6 +221,28 @@ div[role="radiogroup"][role="radiogroup"] label[aria-checked="true"] p {{
     .st-key-nav div[role="radiogroup"][role="radiogroup"] {{
         grid-auto-flow: row !important; grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
     }}
+}}
+@media (max-width: 640px) {{
+    /* en celular el menú de la alumna queda fijo abajo, con el icono arriba del nombre */
+    .st-key-nav_al {{
+        position: fixed !important; left: 10px; right: 10px; bottom: {SEPARACION_MENU}px; z-index: 980; width: auto !important;
+        background: #FFFFFF; border: 1px solid {BORDE}; border-radius: 26px; padding: 5px; box-shadow: 0 8px 26px rgba(74,21,37,0.22);
+    }}
+    .st-key-nav_al [data-testid="stRadio"], .st-key-nav_al [data-testid="stElementContainer"] {{ width: 100% !important; }}
+    .st-key-nav_al div[role="radiogroup"][role="radiogroup"] {{ gap: 2px !important; }}
+    .st-key-nav_al div[role="radiogroup"][role="radiogroup"] label {{
+        background: transparent !important; border: 0 !important; box-shadow: none !important;
+        border-radius: 20px !important; padding: 6px 0 !important; min-height: 52px !important;
+    }}
+    .st-key-nav_al div[role="radiogroup"][role="radiogroup"] label p {{ color: {TEXTO_SUAVE} !important; font-size: 0.75rem !important; }}
+    .st-key-nav_al p span {{ display: block !important; margin: 0 auto 2px !important; font-size: 1.45rem !important; }}
+    .st-key-nav_al div[role="radiogroup"][role="radiogroup"] label:has(input:checked),
+    .st-key-nav_al div[role="radiogroup"][role="radiogroup"] label[aria-checked="true"] {{
+        background: {GUINDA} !important; box-shadow: none !important;
+    }}
+    .st-key-nav_al div[role="radiogroup"][role="radiogroup"] label:has(input:checked) p,
+    .st-key-nav_al div[role="radiogroup"][role="radiogroup"] label[aria-checked="true"] p {{ color: #FFFFFF !important; }}
+    .stApp:has(.st-key-nav_al) div.block-container {{ padding-bottom: {SEPARACION_MENU + 100}px !important; }}
 }}
 </style>
 """, unsafe_allow_html=True)
@@ -222,6 +272,14 @@ def hora_a_time(h: str) -> dtime:
     if ap.upper() == "AM" and hh == 12:
         hh = 0
     return dtime(hh, mm)
+
+
+def orden_hora(h) -> dtime:
+    """Para ordenar: las asistencias del historial pueden no traer hora, y van primero."""
+    try:
+        return hora_a_time(h)
+    except (ValueError, AttributeError):
+        return dtime.min
 
 
 def slot_dt(fecha: str, hora: str):
@@ -375,87 +433,56 @@ def grafica_mensual(df: pd.DataFrame):
 # ------------------------------------------------------------------
 # 4. GOOGLE SHEETS (HÍBRIDO: NUBE O LOCAL)
 # ------------------------------------------------------------------
-def asegurar_hoja(ss, nombre, columnas):
-    try:
-        ws = ss.worksheet(nombre)
-    except gspread.WorksheetNotFound:
-        ws = ss.add_worksheet(title=nombre, rows=300, cols=len(columnas) + 2)
-        ws.append_row(columnas)
-        return ws
-    header = ws.row_values(1)
-    faltan = [c for c in columnas if c not in header]
-    if faltan:
-        nuevo = header + faltan
-        if ws.col_count < len(nuevo):
-            ws.resize(cols=len(nuevo))
-        ws.update(values=[nuevo], range_name="A1")
-    return ws
+HOJAS = {
+    "finanzas": {"titulo": None},  # la primera pestaña del archivo; sus encabezados están en el renglón 6
+    "alumnas": {"titulo": "Alumnas", "columnas": ALUMNAS_COLS},
+    "reservas": {"titulo": "Reservas", "columnas": RESERVAS_COLS},
+    "pagos": {"titulo": "Pagos", "columnas": PAGOS_COLS},
+    "instructoras": {"titulo": "Instructoras", "columnas": INSTRUCTORAS_COLS},
+}
 
 
-def hoja_instructoras(ss):
-    """Hoja Instructoras; si está vacía, la llena con el equipo y los horarios de siempre."""
-    ws = asegurar_hoja(ss, "Instructoras", INSTRUCTORAS_COLS)
-    if len(ws.get_all_values()) < 2:
-        header = ws.row_values(1)
-        horario = texto_horario({(d, h) for d in range(7) for h in HORARIOS})
-        base = {"Estatus": "Activa", "Horario": horario, **{COL_TARIFA[t]: m for t, m in TARIFAS.items()}}
-        ws.append_rows([[{**base, "Nombre": n}.get(c, "") for c in header] for n in INSTRUCTORAS],
-                       value_input_option="RAW")
-    importar_horarios(ss, ws)
-    return ws
-
-
-def importar_horarios(ss, ws):
-    """Pasa una sola vez lo guardado en la hoja Horarios (versión anterior) a Instructoras."""
-    try:
-        vieja = ss.worksheet("Horarios")
-    except gspread.WorksheetNotFound:
-        return
-    semana = {}
-    for f in vieja.get_all_values()[1:]:
-        if len(f) >= 3 and f[0].strip():
-            semana.setdefault(f[0].strip(), {})[f[1].strip()] = f[2]
-    filas = ws.get_all_values()
-    header, completo = filas[0], {(d, h) for d in range(7) for h in HORARIOS}
-    lote = []
-    for i, f in enumerate(filas[1:], start=2):
-        nombre = f[header.index("Nombre")].strip()
-        # Si su horario ya se cambió en Equipo, ese es el más reciente y se respeta
-        if nombre in semana and leer_horario(f[header.index("Horario")]) == completo:
-            turnos = {t for dia, horas in semana[nombre].items() for h in horas.split(",") for t in leer_horario(f"{dia} {h}")}
-            lote.append({"range": rowcol_to_a1(i, header.index("Horario") + 1), "values": [[texto_horario(turnos)]]})
-    if lote:
-        ws.batch_update(lote, value_input_option="RAW")
-    vieja.update_title("Horarios (anterior)")  # se conserva como respaldo y ya no se vuelve a leer
-
-
-@st.cache_resource
-def hojas():
+def credenciales():
     scope = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"]
-    creds = None
-
     # 1. Modo Nube: Lee credenciales de Streamlit Secrets
     try:
         if "gcp_service_account" in st.secrets:
-            creds_dict = dict(st.secrets["gcp_service_account"])
-            creds = Credentials.from_service_account_info(creds_dict, scopes=scope)
+            return Credentials.from_service_account_info(dict(st.secrets["gcp_service_account"]), scopes=scope)
     except Exception:
-        pass
-
+        log.warning("No se pudieron usar las credenciales de Secrets; se intenta con credentials.json", exc_info=True)
     # 2. Modo Local: Si no está en Secrets, lee credentials.json
-    if not creds:
-        with open("credentials.json", "r") as f:
-            creds_data = json.load(f)
-        creds = Credentials.from_service_account_info(creds_data, scopes=scope)
+    with open("credentials.json", "r") as f:
+        return Credentials.from_service_account_info(json.load(f), scopes=scope)
 
-    ss = gspread.authorize(creds).open(NOMBRE_SPREADSHEET)
-    return {
-        "finanzas": ss.sheet1,
-        "alumnas": asegurar_hoja(ss, "Alumnas", ALUMNAS_COLS),    # agrega sola la columna En_Tabla
-        "reservas": asegurar_hoja(ss, "Reservas", RESERVAS_COLS),  # agrega sola la columna Origen
-        "pagos": asegurar_hoja(ss, "Pagos", PAGOS_COLS),  # se crea sola si no existe
-        "instructoras": hoja_instructoras(ss),            # se crea sola con el equipo actual
-    }
+
+def preparar_hojas(hojas: dict, pestanas: dict) -> list:
+    """Una sola vez, al abrir el archivo: llena Instructoras si está vacía y pasa los horarios de la versión anterior."""
+    ws, filas = hojas["instructoras"], datos.leer("instructoras")
+    header, completo = filas[0], {(d, h) for d in range(7) for h in HORARIOS}
+    cambio = False
+    if len(filas) < 2:
+        base = {"Estatus": "Activa", "Horario": texto_horario(completo), **{COL_TARIFA[t]: m for t, m in TARIFAS.items()}}
+        ws.append_rows([[{**base, "Nombre": n}.get(c, "") for c in header] for n in INSTRUCTORAS], value_input_option="RAW")
+        cambio = True
+    if "Horarios" not in pestanas:
+        return ["instructoras"] if cambio else []
+
+    vieja, semana = pestanas["Horarios"], {}
+    for f in vieja.get_all_values()[1:]:
+        if len(f) >= 3 and f[0].strip():
+            semana.setdefault(f[0].strip(), {})[f[1].strip()] = f[2]
+    col = header.index("Horario") + 1
+    for i, f in enumerate(ws.get_all_values()[1:], start=2):
+        nombre = f[header.index("Nombre")].strip()
+        # Si su horario ya se cambió en Equipo, ese es el más reciente y se respeta
+        if nombre in semana and leer_horario(f[col - 1]) == completo:
+            turnos = {t for dia, horas in semana[nombre].items() for h in horas.split(",") for t in leer_horario(f"{dia} {h}")}
+            ws.update_cell(i, col, texto_horario(turnos))
+    vieja.update_title("Horarios (anterior)")  # se conserva como respaldo y ya no se vuelve a leer
+    return ["instructoras"]
+
+
+datos.configurar(credenciales, NOMBRE_SPREADSHEET, HOJAS, preparar_hojas)
 
 
 def pagos_activos() -> bool:
@@ -466,28 +493,54 @@ def pagos_activos() -> bool:
         return False
 
 
-@st.cache_data(ttl=20, show_spinner=False)
-def leer(nombre: str):
-    return hojas()[nombre].get_all_values()
+def leer(nombre: str) -> list:
+    return datos.leer(nombre)
 
 
-def refrescar():
-    leer.clear()
+def refrescar(*nombres):
+    """Lee esas hojas directo de Google y espera. Se usa justo antes de guardar reservas, clases, paquetes o pagos."""
+    datos.vivo(*nombres)
 
 
 def terminar(mensaje: str):
-    refrescar()
     st.session_state["flash"] = mensaje
     st.rerun()
 
 
+def en_orden(f):
+    """Lo que mueve lugares, clases o dinero se hace de una cosa a la vez: así dos pestañas no usan la misma clase."""
+    @functools.wraps(f)
+    def g(*args, **kwargs):
+        with datos.CANDADO:
+            return f(*args, **kwargs)
+    return g
+
+
+VERSION_APP = Path(__file__).stat().st_mtime_ns
+
+
+def por_hoja(*nombres):
+    """Recuerda el resultado hasta que cambie alguna de esas hojas, cambie el día o se actualice la app."""
+    def envolver(f):
+        @functools.wraps(f)
+        def g(*args):
+            clave = (f.__name__, VERSION_APP, args, tuple(datos.version(n) for n in nombres), hoy())
+            valor = datos.recordar(clave, lambda: f(*args))
+            return valor.copy() if isinstance(valor, pd.DataFrame) else valor
+        return g
+    return envolver
+
+
 def df_hoja(nombre: str, fila_header: int = 0) -> pd.DataFrame:
-    rows = leer(nombre)
-    if len(rows) <= fila_header:
-        return pd.DataFrame()
-    return pd.DataFrame(rows[fila_header + 1:], columns=rows[fila_header])
+    def armar():
+        rows = leer(nombre)
+        if len(rows) <= fila_header:
+            return pd.DataFrame()
+        return pd.DataFrame(rows[fila_header + 1:], columns=rows[fila_header])
+    return datos.recordar(("df", nombre, fila_header, datos.version(nombre)), armar).copy()
 
 
+@por_hoja("finanzas")
 def preparar_fin() -> pd.DataFrame:
     df = df_hoja("finanzas", 5)
     if not df.empty and "Monto" in df.columns:
@@ -517,6 +570,7 @@ def estado_alumna(row) -> str:
     return "Activa"
 
 
+@por_hoja("alumnas")
 def preparar_alumnas() -> pd.DataFrame:
     df = df_hoja("alumnas")
     if not df.empty:
@@ -553,6 +607,7 @@ def texto_horario(turnos) -> str:
     return ", ".join(f"{DIAS[d]} {h}" for d, h in sorted(turnos, key=lambda t: (t[0], minutos(t[1]))))
 
 
+@por_hoja("instructoras")
 def equipo() -> list:
     """Todas las instructoras de la hoja, también las que están de baja."""
     lista, df = [], df_hoja("instructoras")
@@ -591,9 +646,45 @@ def fila_por_header(nombre: str, datos: dict) -> list:
 
 
 def actualizar_celdas(nombre: str, fila: int, valores: dict):
-    header = leer(nombre)[0]
-    lote = [{"range": rowcol_to_a1(fila, header.index(c) + 1), "values": [[v]]} for c, v in valores.items()]
-    hojas()[nombre].batch_update(lote, value_input_option="RAW")
+    """Espera a que Google confirme; el cambio se ve de inmediato en la app, sin volver a leer la hoja."""
+    datos.actualizar(nombre, {fila: valores})
+
+
+def fila_alumna(id_al: str):
+    """Índice de la alumna en la hoja, leída en ese momento de Google. None si ya no está."""
+    refrescar("alumnas")
+    al = df_hoja("alumnas")
+    if al.empty:
+        return None
+    m = al.index[al["ID"].str.strip().str.upper() == str(id_al).strip().upper()]
+    return int(m[0]) if len(m) else None
+
+
+LLAVE_RESERVA = ["Fecha", "Hora", "Alumna", "ID_Alumna", "Timestamp"]
+
+
+def ubicar_reserva(idx, r):
+    """Dónde está ahora esa reserva (pudieron borrar o mover renglones a mano). None si no se puede saber."""
+    res = df_hoja("reservas")
+    if res.empty:
+        return None
+    igual = (res[LLAVE_RESERVA] == [r[c] for c in LLAVE_RESERVA]).all(axis=1)
+    if idx in res.index and igual.loc[idx]:
+        return idx
+    donde = res.index[igual]
+    return donde[0] if len(donde) == 1 else None
+
+
+def marcar_reserva(idx, r, valores: dict) -> bool:
+    """Asistencias y avisos. Si hace rato que no se lee la hoja, primero confirma que sea el mismo renglón."""
+    if datos.edad("reservas") > datos.FRESCO:
+        refrescar("reservas")
+    i = ubicar_reserva(idx, r)
+    if i is None:
+        st.error("Esa reserva cambió en la hoja. Recarga la página e intenta de nuevo.")
+        return False
+    actualizar_celdas("reservas", i + 2, valores)
+    return True
 
 
 def fila_finanza(tipo, tipo_clase, categoria, detalle, monto, instructor, n=0) -> list:
@@ -626,6 +717,7 @@ def pin_de(row) -> str:
 
 
 def ajustar_clases(id_alumna: str, nombre: str, delta: int):
+    """Suma o resta clases. Quien la llama ya leyó "alumnas" en vivo y tiene el turno (en_orden)."""
     al = df_hoja("alumnas")
     if al.empty:
         return
@@ -639,6 +731,7 @@ def ajustar_clases(id_alumna: str, nombre: str, delta: int):
     actualizar_celdas("alumnas", idx + 2, {"Clases_Restantes": max(0, actual + delta)})
 
 
+@en_orden
 def activar_pago_en_linea(matricula, concepto, monto, neto, payment_id):
     """
     pagos.py llama esto UNA sola vez cuando un pago de Mercado Pago queda Aprobado.
@@ -646,7 +739,7 @@ def activar_pago_en_linea(matricula, concepto, monto, neto, payment_id):
     marca a la alumna como Pagado, suma las clases y pone el nuevo vencimiento.
     Siempre anota el ingreso en Finanzas y, si hay, la comisión de Mercado Pago como gasto.
     """
-    refrescar()
+    refrescar("alumnas")
     al = preparar_alumnas()
     if al.empty:
         raise RuntimeError("no hay alumnas registradas")
@@ -679,8 +772,7 @@ def activar_pago_en_linea(matricula, concepto, monto, neto, payment_id):
         filas.append(fila_finanza("Gasto", "Comisión", "Comisiones", f"Comisión Mercado Pago #{payment_id}",
                                   comision, "N/A", n=1))
 
-    hojas()["finanzas"].append_rows(filas, value_input_option="RAW")
-    refrescar()
+    datos.agregar_filas("finanzas", filas)
 
 
 def ocupacion(res: pd.DataFrame, fecha, hora, instructor) -> int:
@@ -712,15 +804,10 @@ def misma_hora(res, id_al, nombre, fecha, hora, estatus) -> bool:
     return bool(((mias["Fecha"] == str(fecha)) & (mias["Hora"] == hora) & mias["Estatus"].isin(estatus)).any())
 
 
-@st.cache_resource
-def candado():
-    """Las reservas se hacen de una en una: así nadie usa la misma clase dos veces desde dos pestañas."""
-    return threading.Lock()
-
-
+@en_orden
 def reservar(id_al, nombre, fecha, hora, instructora):
     """Reserva un lugar o, si la clase está llena, apunta en la lista de espera. Regresa (ok, mensaje)."""
-    refrescar()
+    refrescar("reservas", "alumnas", "instructoras")
     res, al = df_hoja("reservas"), preparar_alumnas()
     yo = al[al["ID"].str.strip().str.upper() == id_al.upper()]
     if yo.empty or yo.iloc[0]["Estado"] != "Activa":
@@ -740,32 +827,33 @@ def reservar(id_al, nombre, fecha, hora, instructora):
         "Fecha": str(fecha), "Hora": hora, "Alumna": nombre, "Instructor": instructora,
         "Estatus": "En espera" if llena else "Confirmada",
         "Timestamp": ahora().strftime("%Y-%m-%d %H:%M:%S"), "ID_Alumna": id_al})
-    hojas()["reservas"].append_row(fila, value_input_option="RAW")
-    refrescar()
+    datos.agregar_filas("reservas", [fila])
     if llena:
         return True, "Quedaste en la lista de espera. No se te descuenta clase hasta que entres."
 
     # Verificación posterior: si dos alumnas reservaron al mismo tiempo, gana quien
     # quedó primero en la hoja; la otra reserva se cancela automáticamente.
+    refrescar("reservas")
     res2 = df_hoja("reservas")
     mismo = res2[(res2["Fecha"] == str(fecha)) & (res2["Hora"] == hora) &
                  (res2["Instructor"] == instructora) & (res2["Estatus"] == "Confirmada")]
     propias = mismo[mismo["ID_Alumna"].str.strip().str.upper() == id_al.upper()]
     if not propias.empty and list(mismo.index).index(propias.index[-1]) + 1 > CUPO_MAX:
         actualizar_celdas("reservas", propias.index[-1] + 2, {"Estatus": "Cancelada"})
-        refrescar()
         return False, "Alguien tomó el último lugar al mismo tiempo. No se te descontó ninguna clase."
     ajustar_clases(id_al, nombre, -1)
-    refrescar()
     return True, "¡Clase agendada con éxito!"
 
 
+@en_orden
 def avanzar_espera(fecha, hora, instructora) -> list:
-    """Mete a las primeras de la lista de espera en los lugares libres. Regresa sus nombres."""
+    """
+    Mete a las primeras de la lista de espera en los lugares libres. Regresa sus nombres.
+    Quien la llama acaba de leer reservas, alumnas e instructoras en vivo.
+    """
     dt = slot_dt(str(fecha), hora)
     if not dt or dt - ahora() < timedelta(hours=HORAS_MIN_ESPERA):
         return []
-    refrescar()
     if not da_clase(instructora, dt.date(), hora):
         return []  # está de baja o ya no da esa clase: no entra nadie más
     res = df_hoja("reservas")
@@ -783,31 +871,100 @@ def avanzar_espera(fecha, hora, instructora) -> list:
             continue
         actualizar_celdas("reservas", idx + 2, {"Estatus": "Confirmada", "Origen": "Por avisar"})
         ajustar_clases(r["ID_Alumna"], r["Alumna"], -1)
-        refrescar()
         entraron.append(r["Alumna"])
     return entraron
 
 
-def asistencias_de(res: pd.DataFrame, id_al: str, nombre: str):
-    """([(fecha, hora, instructora)] asistidas, [fechas pasadas por marcar])"""
-    asistidas, por_marcar = [], []
-    mias = reservas_de(res, id_al, nombre)
-    if mias.empty:
-        return asistidas, por_marcar
-    for _, r in mias[mias["Estatus"] == "Confirmada"].iterrows():
-        f = parse_fecha(r["Fecha"])
-        if not f or f > hoy():
+# Estas asistencias nunca descontaron una clase: si se cancelan, no hay nada que devolver
+SIN_DESCUENTO = ("Sin descuento", historial.ORIGEN)
+
+
+@en_orden
+def cancelar_reserva(idx, r):
+    """Cancela, devuelve la clase y mete a la siguiente de la lista de espera. Regresa (ok, mensaje o quiénes entraron)."""
+    refrescar("reservas", "alumnas", "instructoras")
+    i = ubicar_reserva(idx, r)
+    if i is None or df_hoja("reservas").loc[i, "Estatus"] != r["Estatus"]:
+        return False, "Esa reserva acaba de cambiar. Revisa la lista e intenta de nuevo."
+    actualizar_celdas("reservas", i + 2, {"Estatus": "Cancelada"})
+    if r["Estatus"] != "Confirmada":
+        return True, []
+    if r.get("Origen", "") not in SIN_DESCUENTO:
+        ajustar_clases(r["ID_Alumna"], r["Alumna"], +1)
+    return True, avanzar_espera(r["Fecha"], r["Hora"], r["Instructor"])
+
+
+@por_hoja("reservas")
+def asistencias_todas() -> dict:
+    """{matrícula, o ("nombre", nombre) si la reserva no trae matrícula: ([(fecha, hora, instructora)], [fechas por marcar])}"""
+    res, todas = df_hoja("reservas"), {}
+    if res.empty:
+        return todas
+    res = res[res["Estatus"] == "Confirmada"]
+    for f, h, i, asis, ida, nom in zip(res["Fecha"], res["Hora"], res["Instructor"], res["Asistencia"], res["ID_Alumna"], res["Alumna"]):
+        dia = parse_fecha(f)
+        if not dia or dia > hoy() or asis not in ("Asistió", ""):
             continue
-        if r["Asistencia"] == "Asistió":
-            asistidas.append((f, r["Hora"], r["Instructor"]))
-        elif not r["Asistencia"]:
-            por_marcar.append(f)
-    return asistidas, por_marcar
+        asistidas, por_marcar = todas.setdefault(ida.strip().upper() or ("nombre", nom), ([], []))
+        if asis:
+            asistidas.append((dia, h, i))
+        else:
+            por_marcar.append(dia)
+    return todas
+
+
+@por_hoja("reservas")
+def constancia(id_al: str, nombre: str) -> dict:
+    """Asistencias y racha de una alumna."""
+    a1, p1 = asistencias_todas().get(id_al.strip().upper(), ([], []))
+    a2, p2 = asistencias_todas().get(("nombre", nombre), ([], []))
+    asistidas = a1 + a2
+    fechas = [a[0] for a in asistidas]
+    return {"asistidas": asistidas, "fechas": fechas, **rec.calcular_racha(fechas, p1 + p2, hoy())}
+
+
+@por_hoja("reservas", "alumnas")
+def tabla_del_mes() -> list:
+    """[(clases, nombre corto, matrícula)], de más a menos, sin quienes prefieren no aparecer."""
+    tabla = []
+    for _, a in df_hoja("alumnas").iterrows():
+        if str(a.get("En_Tabla", "")).strip().lower() == "no":
+            continue
+        ida = str(a["ID"]).strip()
+        n = rec.clases_del_mes(constancia(ida, str(a["Nombre"]))["fechas"], hoy())
+        if n:
+            tabla.append((n, rec.nombre_corto(a["Nombre"]), ida.upper()))
+    return sorted(tabla, key=lambda t: (-t[0], t[1]))
 
 
 # ------------------------------------------------------------------
 # 5. CONTROL DE ACCESO
 # ------------------------------------------------------------------
+@st.cache_resource
+def intentos() -> dict:
+    """{cuenta: (fallos, bloqueada hasta)}. Se comparte entre todas las sesiones: recargar la página no lo reinicia."""
+    return {}
+
+
+def segundos_bloqueo(cuenta: str) -> int:
+    return max(0, math.ceil(intentos().get(cuenta, (0, 0))[1] - time.time()))
+
+
+def anotar_intento(cuenta: str, bien: bool):
+    todos = intentos()
+    if bien:
+        todos.pop(cuenta, None)
+        return
+    if len(todos) > 5000:  # que nadie llene la memoria probando matrículas inventadas
+        for c in [c for c, (_, hasta) in list(todos.items()) if hasta < time.time()]:
+            todos.pop(c, None)
+    fallos = todos.get(cuenta, (0, 0))[0] + 1
+    todos[cuenta] = (0, time.time() + BLOQUEO_SEG) if fallos >= MAX_INTENTOS else (fallos, 0)
+
+
+CUENTA_DUENA = "*duena*"
+
+
 def acceso_admin() -> bool:
     if st.session_state.get("admin_ok"):
         return True
@@ -826,23 +983,23 @@ def acceso_admin() -> bool:
                  "(Streamlit Cloud: Settings → Secrets; local: .streamlit/secrets.toml).")
         return False
 
-    restante = st.session_state.get("bloqueo_hasta", 0) - time.time()
-    if restante > 0:
-        st.error(f"Demasiados intentos. Espera {int(restante)} segundos.")
+    if segundos_bloqueo(CUENTA_DUENA):
+        st.error(f"Demasiados intentos. Espera {segundos_bloqueo(CUENTA_DUENA)} segundos.")
         return False
 
     pwd = st.text_input("Ingresa tu contraseña de Dueño:", type="password")
     if pwd:
         if hmac.compare_digest(pwd.encode(), clave.encode()):
+            anotar_intento(CUENTA_DUENA, True)
             st.session_state["admin_ok"] = True
-            st.session_state["intentos"] = 0
+            st.session_state.pop("pwd_fallida", None)
             st.rerun()
-        else:
-            st.session_state["intentos"] = st.session_state.get("intentos", 0) + 1
-            if st.session_state["intentos"] >= MAX_INTENTOS:
-                st.session_state["bloqueo_hasta"] = time.time() + BLOQUEO_SEG
-                st.session_state["intentos"] = 0
-            st.error("Contraseña incorrecta.")
+        # Streamlit repite la página con el mismo texto: una contraseña equivocada solo cuenta una vez
+        huella = hashlib.sha256(pwd.encode()).hexdigest()
+        if st.session_state.get("pwd_fallida") != huella:
+            st.session_state["pwd_fallida"] = huella
+            anotar_intento(CUENTA_DUENA, False)
+        st.error("Contraseña incorrecta.")
     else:
         st.warning("🔒 Ingresa la contraseña de administrador para ver el panel completo.")
     return False
@@ -851,13 +1008,9 @@ def acceso_admin() -> bool:
 # ------------------------------------------------------------------
 # 6. VISTA ALUMNA
 # ------------------------------------------------------------------
-def login_alumna(df_al):
+def login_alumna():
     html(tarjeta(f"<p style='font-size:0.85rem;color:{GUINDA};font-weight:700;letter-spacing:1px;margin:0;'>"
                  "PORTAL DE RESERVAS STTOICA</p>"))
-    restante = st.session_state.get("al_bloqueo", 0) - time.time()
-    if restante > 0:
-        st.error(f"Demasiados intentos. Espera {int(restante)} segundos.")
-        return
     with st.form("form_entrar"):
         matricula = st.text_input("Tu ID o matrícula (Ej. STTOICA-01)").strip()
         pin = st.text_input("Tu PIN (por defecto, los últimos 4 dígitos de tu teléfono)",
@@ -865,16 +1018,24 @@ def login_alumna(df_al):
         entrar = st.form_submit_button("Entrar", width="stretch")
     if not entrar:
         return
-    match = df_al[df_al["ID"].str.strip().str.upper() == matricula.upper()]
-    esperado = pin_de(match.iloc[0]) if matricula and not match.empty else ""
-    if esperado and hmac.compare_digest(solo_digitos(pin).encode(), esperado.encode()):
-        st.session_state["al_intentos"] = 0
+    cuenta = matricula.upper()[:40]
+    if not cuenta:
+        st.warning("Escribe tu matrícula y tu PIN.")
+        return
+    if segundos_bloqueo(cuenta):
+        st.error(f"Demasiados intentos. Espera {segundos_bloqueo(cuenta)} segundos.")
+        return
+    df_al = preparar_alumnas()
+    if df_al.empty or "ID" not in df_al.columns:
+        st.warning("⚠️ El sistema de matrículas se está configurando. Vuelve a intentarlo en un momento.")
+        return
+    match = df_al[df_al["ID"].str.strip().str.upper() == cuenta]
+    esperado = pin_de(match.iloc[0]) if not match.empty else ""
+    bien = bool(esperado) and hmac.compare_digest(solo_digitos(pin).encode(), esperado.encode())
+    anotar_intento(cuenta, bien)
+    if bien:
         st.session_state["al_id"] = str(match.iloc[0]["ID"]).strip()
         st.rerun()
-    st.session_state["al_intentos"] = st.session_state.get("al_intentos", 0) + 1
-    if st.session_state["al_intentos"] >= MAX_INTENTOS:
-        st.session_state["al_bloqueo"] = time.time() + BLOQUEO_SEG
-        st.session_state["al_intentos"] = 0
     st.warning("⚠️ ID o PIN incorrectos. Verifica tus datos o comunícate al estudio.")
 
 
@@ -924,31 +1085,34 @@ def salir_alumna():
         st.session_state.pop(k, None)
 
 
+ICONOS_ALUMNA = {"Inicio": "home", "Clases": "calendar_month", "Logros": "star", "Cuenta": "person"}
+
+
 def vista_alumna():
-    df_al = preparar_alumnas()
-    if df_al.empty or "ID" not in df_al.columns:
-        st.warning("⚠️ El sistema de matrículas se está configurando. Vuelve a intentarlo en un momento.")
-        return
     id_al = st.session_state.get("al_id", "")
-    match = df_al[df_al["ID"].str.strip().str.upper() == id_al.upper()] if id_al else df_al.iloc[0:0]
+    if not id_al:  # la entrada se muestra sin esperar a Google; los datos ya vienen en camino
+        login_alumna()
+        return
+    df_al = preparar_alumnas()
+    match = df_al[df_al["ID"].str.strip().str.upper() == id_al.upper()] if not df_al.empty else df_al
     if match.empty:
         salir_alumna()
-        login_alumna(df_al)
+        login_alumna()
         return
 
     info = match.iloc[0]
     res = df_hoja("reservas")
-    secciones = ["Inicio", "Clases", "Logros", "Cuenta"]
-    seccion = st.radio("Sección", secciones, horizontal=True, width="stretch", label_visibility="collapsed", key="nav_al")
+    seccion = st.radio("Sección", list(ICONOS_ALUMNA), horizontal=True, width="stretch", label_visibility="collapsed",
+                       key="nav_al", format_func=lambda x: f":material/{ICONOS_ALUMNA[x]}: {x}")
     st.markdown("<div style='height:6px'></div>", unsafe_allow_html=True)
     if seccion == "Inicio":
         alumna_inicio(info, res)
     elif seccion == "Clases":
         alumna_clases(info, res)
     elif seccion == "Logros":
-        alumna_logros(info, res, df_al)
+        alumna_logros(info)
     else:
-        alumna_cuenta(info, match.index[0], res)
+        alumna_cuenta(info)
 
 
 def aviso_paquete(info, con_pago=True):
@@ -972,9 +1136,8 @@ def ir_a_tarjetas():
 def alumna_inicio(info, res):
     id_al, nombre = str(info["ID"]).strip(), str(info["Nombre"])
     primer = escape(nombre.split()[0]) if nombre.split() else "Alumna"
-    asistidas, por_marcar = asistencias_de(res, id_al, nombre)
-    fechas = [a[0] for a in asistidas]
-    r = rec.calcular_racha(fechas, por_marcar, hoy())
+    r = constancia(id_al, nombre)
+    asistidas, fechas = r["asistidas"], r["fechas"]
     emoji, nom_nivel, faltan = rec.nivel(r["racha"])
 
     if r["racha"] == 0:
@@ -1053,15 +1216,14 @@ def mis_proximas(id_al, nombre, res):
             f"{badge('En espera') if espera else ''}</div>"))
         if espera:
             if st.button("Salir de la lista de espera", key=f"cx_{idx}", width="stretch"):
-                actualizar_celdas("reservas", idx + 2, {"Estatus": "Cancelada"})
-                terminar("Saliste de la lista de espera.")
+                ok, msg = cancelar_reserva(idx, r)
+                terminar("Saliste de la lista de espera." if ok else msg)
         elif dt - ahora() >= timedelta(hours=HORAS_MIN_CANCELAR):
             if st.button("Cancelar esta clase", key=f"cx_{idx}", width="stretch"):
-                actualizar_celdas("reservas", idx + 2, {"Estatus": "Cancelada"})
-                ajustar_clases(id_al, nombre, +1)
-                avanzar_espera(r["Fecha"], r["Hora"], r["Instructor"])
-                st.session_state.pop("ultima_reserva", None)
-                terminar("Clase cancelada. Tu clase regresó a tu paquete.")
+                ok, msg = cancelar_reserva(idx, r)
+                if ok:
+                    st.session_state.pop("ultima_reserva", None)
+                terminar("Clase cancelada. Tu clase regresó a tu paquete." if ok else msg)
         else:
             st.caption(f"Solo se puede cancelar con {HORAS_MIN_CANCELAR} horas de anticipación.")
 
@@ -1097,10 +1259,10 @@ def alumna_clases(info, res):
         return
     horas = sorted((h for h in turnos if slot_dt(str(fecha), h) > ahora()), key=minutos)
     if not horas:
-        st.info("Ya no hay más clases ese día. Elige otra fecha." if todas else
-                ("No hay clases ese día. Elige otra fecha." if quien == "Todas" else
-                 f"{quien} no da clases ese día. Elige otra fecha o instructora."))
+        st.info("Ya no hay más clases ese día. Elige otra fecha.")
         return
+    if not res.empty:
+        res = res[res["Fecha"] == str(fecha)]  # de aquí en adelante solo importa ese día
     for h in horas:
         dt = slot_dt(str(fecha), h)
         html(f"<p style='margin:12px 0 2px 0;font-weight:800;color:{GUINDA};'>{h}</p>")
@@ -1136,8 +1298,7 @@ def alumna_clases(info, res):
                     st.session_state["por_confirmar"] = clave
                     st.rerun()
                 st.session_state.pop("por_confirmar", None)
-                with candado():
-                    ok, msg = reservar(id_al, nombre, fecha, h, instr)
+                ok, msg = reservar(id_al, nombre, fecha, h, instr)
                 if not ok:
                     st.error(msg)
                 else:
@@ -1149,19 +1310,6 @@ def alumna_clases(info, res):
                 st.caption(f"Faltan menos de {HORAS_MIN_CANCELAR} horas: si confirmas, ya no podrás cancelarla.")
 
 
-def mostrar_tarjeta(imagen: bytes, archivo: str, tipo: str):
-    """Vista previa con los botones de Compartir y Descargar."""
-    import streamlit.components.v1 as components
-
-    _, centro, _ = st.columns([1, 3, 1])
-    centro.image(imagen, width="stretch")
-    try:
-        components.html(tarjetas.boton_compartir_html(imagen, archivo, tipo), height=tarjetas.ALTO_COMPARTIR)
-    except Exception:
-        pass  # queda el botón de descargar
-    st.download_button("Descargar imagen", imagen, file_name=archivo, mime=tipo, width="stretch", key="bajar_tarjeta")
-
-
 def version_tarjetas() -> str:
     """Cambia si se actualiza tarjetas.py o el logo; así no se siguen mostrando diseños viejos guardados en memoria."""
     logo = LOGO.stat() if LOGO.exists() else None
@@ -1171,46 +1319,64 @@ def version_tarjetas() -> str:
 @st.cache_data(show_spinner=False, max_entries=60)
 def capas_foto(total, este_mes, racha, fecha, nombre, version):
     """Se guardan en memoria para que la sección abra rápido. No incluyen ninguna foto. version: ver version_tarjetas."""
-    return tarjetas.estilos_foto(total, este_mes, racha, fecha, nombre)
+    return tarjetas.piezas_foto(total, este_mes, racha, fecha, nombre)
 
 
-def compartir_logros(nombre, asistidas, racha):
-    html(titulo("COMPARTE EN INSTAGRAM"))
+@st.cache_data(show_spinner=False, max_entries=120)
+def capas_mes(nombre, anio, mes, dias, total, racha, version):
+    """La tarjeta "Mi mes" ya dibujada. dias: un número por cada clase de ese mes."""
+    return tarjetas.piezas_calendario(nombre, anio, mes, MESES[mes - 1], dias, total, racha)
+
+
+@st.fragment  # cambiar de tarjeta o de mes solo vuelve a cargar esta parte, no toda la página
+def compartir_logros(id_al, nombre):
+    try:
+        elegir_tarjeta(id_al, nombre)
+    except Exception:
+        log.exception("Falló la sección de tarjetas")
+        st.info("No pudimos preparar tu tarjeta en este momento. Recarga la página en unos segundos.")
+
+
+def elegir_tarjeta(id_al, nombre):
+    import streamlit.components.v1 as components
+
+    c = constancia(id_al, nombre)
+    asistidas, fechas = c["asistidas"], c["fechas"]
+    html(titulo("COMPARTE TUS LOGROS EN INSTAGRAM"))
     if not asistidas:
         st.caption("Aquí podrás crear tu tarjeta para historias con tu primera asistencia.")
         return
     primer = (nombre.split() or ["Alumna"])[0].capitalize()
-    fechas = [a[0] for a in asistidas]
     cual = st.radio("Tarjeta", ["Mi mes", "Con mi foto"], horizontal=True, width="stretch",
                     label_visibility="collapsed", key="tarjeta_cual")
 
     if cual == "Mi mes":
         meses = sorted({(f.year, f.month) for f in fechas}, reverse=True)
         anio, mes = st.selectbox("Mes", meses, format_func=lambda m: f"{MESES[m[1] - 1].capitalize()} {m[0]}", key="tarjeta_mes")
-        img = tarjetas.calendario_png(primer, anio, mes, MESES[mes - 1], fechas)
-        mostrar_tarjeta(img, f"sttoica_{MESES[mes - 1]}_{anio}.png", "image/png")
+        dias = tuple(sorted(f.day for f in fechas if (f.year, f.month) == (anio, mes)))
+        # El total y la racha son los de hoy: en un mes pasado no corresponden y no se ofrecen
+        actuales = (len(fechas), c["racha"]) if (anio, mes) == (hoy().year, hoy().month) else (0, 0)
+        piezas = capas_mes(primer, anio, mes, dias, *actuales, version_tarjetas())
+        components.html(tarjetas.editor_html(piezas, f"sttoica_{MESES[mes - 1]}_{anio}.png", id_al, con_foto=False),
+                        height=tarjetas.ALTO_MES)
         return
 
-    import streamlit.components.v1 as components
-
-    ultima = max(asistidas, key=lambda a: (a[0], hora_a_time(a[1])))
+    ultima = max(asistidas, key=lambda a: (a[0], orden_hora(a[1])))
     dia, mes = ultima[0], MESES[ultima[0].month - 1]
     fecha = {"corta": f"{DIAS[dia.weekday()]} {dia.day} de {mes}", "mini": f"{dia.day} {mes[:3]}", "mes": mes}
     # Las clases se cuentan en el mes de la última clase, para que coincidan con la fecha de la tarjeta
-    estilos = capas_foto(len(fechas), rec.clases_del_mes(fechas, dia), racha, fecha, primer, version_tarjetas())
-    components.html(tarjetas.editor_foto_html(estilos, f"sttoica_clase_{len(fechas)}.jpg"),
-                    height=tarjetas.ALTO_EDITOR)
+    piezas = capas_foto(len(fechas), rec.clases_del_mes(fechas, dia), c["racha"], fecha, primer, version_tarjetas())
+    components.html(tarjetas.editor_html(piezas, f"sttoica_clase_{len(fechas)}.jpg", id_al), height=tarjetas.ALTO_EDITOR)
 
 
-def alumna_logros(info, res, df_al):
+def alumna_logros(info):
     id_al, nombre = str(info["ID"]).strip(), str(info["Nombre"])
-    asistidas, por_marcar = asistencias_de(res, id_al, nombre)
-    fechas = [a[0] for a in asistidas]
-    r = rec.calcular_racha(fechas, por_marcar, hoy())
+    r = constancia(id_al, nombre)
+    asistidas, fechas = r["asistidas"], r["fechas"]
 
     # Va primero porque es lo que más les gusta a las alumnas
     if tarjetas:
-        compartir_logros(nombre, asistidas, r["racha"])
+        compartir_logros(id_al, nombre)
 
     html(titulo(f"RETO DE {MESES[hoy().month - 1].upper()}"))
     mes = rec.clases_del_mes(fechas, hoy())
@@ -1241,17 +1407,9 @@ def alumna_logros(info, res, df_al):
     html(f"<div style='display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px;'>{cajas}</div>")
 
     html(titulo(f"TABLA DE {MESES[hoy().month - 1].upper()}"))
-    tabla = []
-    for _, a in df_al.iterrows():
-        if str(a.get("En_Tabla", "")).strip().lower() == "no":
-            continue
-        ida = str(a["ID"]).strip()
-        n = rec.clases_del_mes([x[0] for x in asistencias_de(res, ida, str(a["Nombre"]))[0]], hoy())
-        if n:
-            tabla.append((n, rec.nombre_corto(a["Nombre"]), ida.upper() == id_al.upper()))
+    tabla = [(n, nom, ida == id_al.upper()) for n, nom, ida in tabla_del_mes()]
     if not tabla:
         st.caption("La tabla se llena con la primera asistencia del mes.")
-    tabla.sort(key=lambda t: (-t[0], t[1]))
     filas = ""
     for n, nom, soy in tabla:
         lugar = 1 + sum(1 for t in tabla if t[0] > n)  # empates comparten lugar
@@ -1265,7 +1423,7 @@ def alumna_logros(info, res, df_al):
         html(tarjeta(filas))
 
 
-def alumna_cuenta(info, idx, res):
+def alumna_cuenta(info):
     id_al, nombre = str(info["ID"]).strip(), str(info["Nombre"])
     restantes, vence = parse_int(info.get("Clases_Restantes", "")), parse_fecha(info.get("Vencimiento", ""))
     html(tarjeta(
@@ -1284,18 +1442,20 @@ def alumna_cuenta(info, idx, res):
     nuevo = st.toggle("Aparecer en la tabla del mes", value=visible,
                       help="Las demás alumnas ven tu primer nombre, tu inicial y tus clases del mes.")
     if nuevo != visible:
-        actualizar_celdas("alumnas", idx + 2, {"En_Tabla": "Sí" if nuevo else "No"})
+        idx = fila_alumna(id_al)
+        if idx is not None:
+            actualizar_celdas("alumnas", idx + 2, {"En_Tabla": "Sí" if nuevo else "No"})
         terminar("Listo, cambio guardado.")
 
     html(titulo("MIS ÚLTIMAS CLASES"))
-    asistidas, _ = asistencias_de(res, id_al, nombre)
+    asistidas = constancia(id_al, nombre)["asistidas"]
     if not asistidas:
         st.caption("Aquí verás las clases a las que has asistido.")
     else:
-        ultimas = sorted(asistidas, key=lambda a: (a[0], hora_a_time(a[1])), reverse=True)[:8]
+        ultimas = sorted(asistidas, key=lambda a: (a[0], orden_hora(a[1])), reverse=True)[:8]
         html(tarjeta("".join(
             f"<div style='display:flex;justify-content:space-between;padding:6px 0;font-size:0.88rem;color:{TEXTO};'>"
-            f"<span>{fecha_larga(f)}, {escape(h)}</span><span style='color:{TEXTO_SUAVE};'>{escape(i)}</span></div>"
+            f"<span>{fecha_larga(f)}{f', {escape(h)}' if h else ''}</span><span style='color:{TEXTO_SUAVE};'>{escape(i)}</span></div>"
             for f, h, i in ultimas)))
     if st.button("Cerrar sesión", width="stretch"):
         salir_alumna()
@@ -1330,7 +1490,7 @@ def tab_inicio(fin, al, res):
 <p style="margin:8px 0 0 0;font-size:0.75rem;color:{CREMA_OSCURO};">Gastos</p>
 <p style="margin:0;font-size:0.95rem;color:#EF9A9A;font-weight:bold;">-${total_gas:,.2f}</p></div></div>""")
 
-    semana_estudio(al, res)
+    semana_estudio()
 
     alertas = []
     if not al.empty:
@@ -1379,10 +1539,12 @@ def tab_inicio(fin, al, res):
         st.info("No hay movimientos registrados.")
 
 
-def semana_estudio(al, res):
-    """Reservas por semana, ocupación y alumnas que se están alejando."""
+@por_hoja("reservas", "alumnas")
+def cuentas_semana():
+    """(reservas de la semana, clases con gente, ocupación, gráfica, [(días sin venir, alumna)]). None si no hay reservas."""
+    res, al = df_hoja("reservas"), preparar_alumnas()
     if res.empty:
-        return
+        return None
     conf = res[res["Estatus"] == "Confirmada"].copy()
     conf["F"] = conf["Fecha"].map(parse_fecha)
     conf = conf[conf["F"].notna()]
@@ -1390,11 +1552,6 @@ def semana_estudio(al, res):
     sem = conf[(conf["F"] >= ini) & (conf["F"] < ini + timedelta(days=7))]
     clases = sem.groupby(["Fecha", "Hora", "Instructor"]).ngroups if len(sem) else 0
     ocup = f"{len(sem) / (clases * CUPO_MAX):.0%}" if clases else "—"
-    html(titulo("LA SEMANA EN EL ESTUDIO"))
-    html(mini_cards([("RESERVAS", len(sem)), ("CLASES CON GENTE", clases), ("OCUPACIÓN", ocup)]))
-    html(tarjeta(f"<p style='margin:0 0 6px 0;font-size:0.8rem;font-weight:700;color:{GUINDA};'>Reservas por semana</p>"
-                 + barras_semanas(rec.por_semana(list(conf["F"]), hoy(), 8))))
-
     lejos = []
     for _, a in al.iterrows():
         if a["Estado"] != "Activa":
@@ -1407,9 +1564,20 @@ def semana_estudio(al, res):
         dias = (hoy() - (vino["F"].max() if not vino.empty else mias["F"].min())).days
         if dias >= DIAS_SIN_VENIR:
             lejos.append((dias, a))
+    return len(sem), clases, ocup, barras_semanas(rec.por_semana(list(conf["F"]), hoy(), 8)), sorted(lejos, key=lambda x: -x[0])
+
+
+def semana_estudio():
+    """Reservas por semana, ocupación y alumnas que se están alejando."""
+    cuentas = cuentas_semana()
+    if cuentas is None:
+        return
+    reservas, clases, ocup, grafica, lejos = cuentas
+    html(titulo("LA SEMANA EN EL ESTUDIO"))
+    html(mini_cards([("RESERVAS", reservas), ("CLASES CON GENTE", clases), ("OCUPACIÓN", ocup)]))
+    html(tarjeta(f"<p style='margin:0 0 6px 0;font-size:0.8rem;font-weight:700;color:{GUINDA};'>Reservas por semana</p>" + grafica))
     if not lejos:
         return
-    lejos.sort(key=lambda x: -x[0])
     html(titulo("HACE TIEMPO QUE NO VIENEN"))
     for dias, a in lejos[:6]:
         nom = str(a["Nombre"])
@@ -1445,8 +1613,8 @@ def avisos_espera(al, res):
         if link:
             c1.link_button("📲 Avisarle", link, width="stretch")
         if c2.button("Ya le avisé", key=f"avis_{idx}", width="stretch"):
-            actualizar_celdas("reservas", idx + 2, {"Origen": "Avisada"})
-            terminar("Aviso marcado.")
+            if marcar_reserva(idx, r, {"Origen": "Avisada"}):
+                terminar("Aviso marcado.")
 
 
 def avisos_equipo(al, res):
@@ -1474,8 +1642,8 @@ def avisos_equipo(al, res):
         if link:
             c1.link_button("📲 Avisarle", link, width="stretch")
         if c2.button("Ya le avisé", key=f"avisq_{idx}", width="stretch"):
-            actualizar_celdas("reservas", idx + 2, {"Origen": "Cambio avisado" if cambio else "Cancelación avisada"})
-            terminar("Aviso marcado.")
+            if marcar_reserva(idx, r, {"Origen": "Cambio avisado" if cambio else "Cancelación avisada"}):
+                terminar("Aviso marcado.")
 
 
 def tab_horarios(res):
@@ -1517,13 +1685,13 @@ def tab_clases(al, res):
         tab_asistencia(al, res)
 
 
-def registrar_asistencias(al, elegidas, fecha, hora, instructora, descontar):
-    """Anota como "Asistió" a alumnas que no reservaron. elegidas: índices de la hoja Alumnas. Regresa (listas, repetidas, sin_descuento)."""
-    refrescar()
-    res = df_hoja("reservas")
+@en_orden
+def registrar_asistencias(elegidas, fecha, hora, instructora, descontar):
+    """Anota como "Asistió" a alumnas que no reservaron. elegidas: matrículas. Regresa (listas, repetidas, sin_descuento)."""
+    refrescar("reservas", "alumnas")
+    res, al = df_hoja("reservas"), df_hoja("alumnas")
     filas, cobrar, repetidas, sin_desc = [], [], [], []
-    for idx in elegidas:
-        a = al.loc[idx]
+    for _, a in al[al["ID"].str.strip().isin(elegidas)].iterrows():
         id_al, nombre = str(a["ID"]).strip(), str(a["Nombre"])
         if misma_hora(res, id_al, nombre, fecha, hora, ["Confirmada"]):
             repetidas.append(nombre)
@@ -1539,11 +1707,9 @@ def registrar_asistencias(al, elegidas, fecha, hora, instructora, descontar):
             # "Sin descuento": si luego se cancela, no hay clase que devolver
             "Origen": "Agregada" if cobra else "Sin descuento"}))
     if filas:
-        hojas()["reservas"].append_rows(filas, value_input_option="RAW")
+        datos.agregar_filas("reservas", filas)
     for id_al, nombre in cobrar:
-        refrescar()
         ajustar_clases(id_al, nombre, -1)
-    refrescar()
     return len(filas), repetidas, sin_desc
 
 
@@ -1553,7 +1719,7 @@ def agregar_asistencia(al):
         if al.empty or not nombres:
             st.caption("Primero registra alumnas e instructoras.")
             return
-        opciones = {f"{a['Nombre']} · {a['ID']}": idx for idx, a in al.iterrows()}
+        opciones = {f"{a['Nombre']} · {a['ID']}": str(a["ID"]).strip() for _, a in al.iterrows()}
         with st.form("form_asistencia", clear_on_submit=True):
             quienes = st.multiselect("Alumnas", list(opciones), key="asis_alumnas", placeholder="Elige una o varias")
             fecha = st.date_input("Fecha de la clase", value=hoy(), max_value=hoy(), key="asis_fecha")
@@ -1569,7 +1735,7 @@ def agregar_asistencia(al):
         elif slot_dt(str(fecha), hora) > ahora():
             st.error("Esa clase todavía no empieza. Elige una hora que ya haya pasado.")
         else:
-            n, repetidas, sin_desc = registrar_asistencias(al, [opciones[q] for q in quienes], fecha, hora, instr, descontar)
+            n, repetidas, sin_desc = registrar_asistencias([opciones[q] for q in quienes], fecha, hora, instr, descontar)
             msg = f"{n} asistencia(s) agregada(s)."
             if repetidas:
                 msg += f" Ya tenían clase a esa hora: {', '.join(repetidas)}."
@@ -1597,12 +1763,12 @@ def tab_asistencia(al, res):
     por_marcar = int((dia["Asistencia"] == "").sum())
     html(mini_cards([("AGENDADAS", len(dia)), ("ASISTIERON", asistieron), ("POR MARCAR", por_marcar)]))
 
-    grupos = sorted(dia.groupby(["Hora", "Instructor"]), key=lambda g: (hora_a_time(g[0][0]), g[0][1]))
+    grupos = sorted(dia.groupby(["Hora", "Instructor"]), key=lambda g: (orden_hora(g[0][0]), g[0][1]))
     for (hora, instr), g in grupos:
         esperan = len(en_espera(res, fecha, hora, instr))
         html(tarjeta(
             f"<div style='display:flex;justify-content:space-between;align-items:center;'>"
-            f"<p style='margin:0;font-weight:700;color:{GUINDA};'>{escape(hora)} · {escape(instr)}</p>"
+            f"<p style='margin:0;font-weight:700;color:{GUINDA};'>{escape(' · '.join(x for x in (hora, instr) if x) or 'Sin hora')}</p>"
             f"<p style='margin:0;font-size:0.8rem;color:{TEXTO_SUAVE};'>{len(g)}/{CUPO_MAX} lugares{f' · {esperan} en espera' if esperan else ''}</p></div>"
             f"{barra_ocupacion(len(g), CUPO_MAX)}"))
 
@@ -1613,29 +1779,31 @@ def tab_asistencia(al, res):
             c1.markdown(f"<p style='margin:6px 0;color:#1A1817;font-weight:600;'>{escape(r['Alumna'])} &nbsp;{badge(estado)}</p>",
                         unsafe_allow_html=True)
             if c2.button("✔", key=f"ok_{idx}", help="Asistió"):
-                actualizar_celdas("reservas", idx + 2, {"Asistencia": "Asistió"})
-                terminar(f"{r['Alumna']}: Asistió")
+                if marcar_reserva(idx, r, {"Asistencia": "Asistió"}):
+                    terminar(f"{r['Alumna']}: Asistió")
             if c3.button("✖", key=f"no_{idx}", help="No asistió"):
-                actualizar_celdas("reservas", idx + 2, {"Asistencia": "No asistió"})
-                terminar(f"{r['Alumna']}: No asistió")
+                if marcar_reserva(idx, r, {"Asistencia": "No asistió"}):
+                    terminar(f"{r['Alumna']}: No asistió")
             if c4.button("🚫", key=f"cx_adm_{idx}", help="Cancelar reserva"):
-                actualizar_celdas("reservas", idx + 2, {"Estatus": "Cancelada"})
-                if r.get("Origen", "") != "Sin descuento":
-                    ajustar_clases(r["ID_Alumna"], r["Alumna"], +1)
-                entro = avanzar_espera(r["Fecha"], r["Hora"], r["Instructor"])
+                ok, entro = cancelar_reserva(idx, r)
+                if not ok:
+                    terminar(entro)
                 terminar("Reserva cancelada." + (f" Entró {', '.join(entro)} desde la lista de espera." if entro else ""))
 
     st.markdown("<br>", unsafe_allow_html=True)
     st.caption("Al registrar sueldos se paga una vez por clase, según la tarifa de cada instructora en Equipo: "
                "la de clase dictada si asistió alguien, o la de «no fue al estudio» si nadie asistió.")
     if st.button("💸 Registrar sueldos de este día", width="stretch"):
-        registrar_sueldos(dia, fecha)
+        registrar_sueldos(fecha)
 
 
-def registrar_sueldos(dia: pd.DataFrame, fecha):
-    filas, lote, omitidas, n = [], [], 0, 0
-    header = leer("reservas")[0]
-    col_pago = header.index("Pago_Registrado") + 1
+@en_orden
+def registrar_sueldos(fecha):
+    refrescar("reservas")
+    res = df_hoja("reservas")
+    # Las asistencias del historial son de antes de la app: esas clases ya se pagaron
+    dia = res[(res["Fecha"] == str(fecha)) & ~res["Estatus"].isin(["Cancelada", "En espera"]) & (res["Origen"] != historial.ORIGEN)]
+    filas, pagadas, omitidas, n = [], {}, 0, 0
     for (hora, instr), g in dia.groupby(["Hora", "Instructor"]):
         if (g["Pago_Registrado"] == "Sí").any():
             continue
@@ -1647,16 +1815,114 @@ def registrar_sueldos(dia: pd.DataFrame, fecha):
         tarifa = tarifa_de(instr, tipo_clase)
         filas.append(fila_finanza("Gasto", tipo_clase, "Sueldos", f"Sueldo {instr} {fecha} {hora}",
                                   tarifa, instr, n))
-        lote += [{"range": rowcol_to_a1(i + 2, col_pago), "values": [["Sí"]]} for i in g.index]
+        pagadas.update({i + 2: {"Pago_Registrado": "Sí"} for i in g.index})
     if not filas:
         st.warning("No hay sueldos por registrar: ya se pagaron o faltan clases por marcar asistencia."
                    if omitidas else "No hay sueldos pendientes para este día.")
         return
-    hojas()["finanzas"].append_rows(filas, value_input_option="RAW")
-    hojas()["reservas"].batch_update(lote, value_input_option="RAW")
+    datos.agregar_filas("finanzas", filas)
+    datos.actualizar("reservas", pagadas)
     total = sum(f[7] for f in filas)
     extra = f" ({omitidas} clase(s) sin completar)" if omitidas else ""
     terminar(f"Sueldos registrados: {len(filas)} clase(s), {formato_moneda(total)}{extra}")
+
+
+def revisar_historial(contenido: bytes) -> dict:
+    """Compara el Excel con lo que ya hay en la app. No guarda nada."""
+    libro = datos.recordar(("excel", hashlib.sha256(contenido).hexdigest(), VERSION_APP), lambda: historial.leer_excel(contenido))
+    return historial.revisar(libro, df_hoja("alumnas").to_dict("records"), df_hoja("reservas").to_dict("records"),
+                             PAQUETES, [e["nombre"] for e in equipo()], hoy())
+
+
+@en_orden
+def subir_historial(contenido: bytes) -> str:
+    """Vuelve a revisar con los datos de este momento y sube lo que está claro. No toca clases, pagos ni sueldos."""
+    refrescar("alumnas", "reservas", "instructoras")
+    rev = revisar_historial(contenido)
+    ids, filas, n = {}, [], parse_int(siguiente_id(df_hoja("alumnas")).split("-")[1])
+    for a in rev["nuevas"]:
+        ids[a["clave"]] = (f"STTOICA-{n:02d}", a["Nombre"])
+        filas.append(fila_por_header("alumnas", {**a, "ID": ids[a["clave"]][0]}))
+        n += 1
+    if filas:
+        datos.agregar_filas("alumnas", filas)
+    t, filas_r = ahora().strftime("%Y-%m-%d %H:%M:%S"), []
+    for x in rev["asistencias"]:
+        id_al, nombre = (x["matricula"], x["nombre"]) if x["matricula"] else ids[x["clave"]]
+        filas_r.append(fila_por_header("reservas", {
+            "Fecha": x["Fecha"], "Hora": x["Hora"], "Alumna": nombre, "Instructor": x["Instructor"], "Estatus": "Confirmada",
+            "Timestamp": t, "ID_Alumna": id_al, "Asistencia": "Asistió", "Origen": historial.ORIGEN}))
+    if filas_r:
+        datos.agregar_filas("reservas", filas_r)
+    return (f"Listo: {len(filas)} alumna(s) nueva(s) y {len(filas_r)} asistencia(s)."
+            + (f" Quedaron {len(rev['dudas'])} dato(s) por revisar, que no se subieron." if rev["dudas"] else ""))
+
+
+def seccion_importar():
+    """Alumnas que ya venían al estudio antes de la app."""
+    st.caption("Para alumnas que ya venían antes de la app: su racha y sus insignias cuentan desde que empezaron. "
+               "El historial no descuenta clases ni genera sueldos.")
+    try:
+        import openpyxl  # noqa: F401
+    except ImportError:
+        st.warning("Falta openpyxl en requirements.txt para poder leer archivos de Excel.")
+        return
+    st.download_button("1. Descargar plantilla", datos.recordar(("plantilla", VERSION_APP), lambda: historial.plantilla(PAQUETES)),
+                       "plantilla_alumnas_sttoica.xlsx", key="imp_plantilla", width="stretch")
+    archivo = st.file_uploader("2. Sube tu archivo lleno", type=["xlsx"], key=f"imp_archivo_{st.session_state.get('imp_n', 0)}")
+    if not archivo:
+        return
+    contenido = archivo.getvalue()
+    try:
+        rev = revisar_historial(contenido)
+    except Exception:
+        log.exception("No se pudo leer el Excel del historial")
+        st.error("No se pudo leer el archivo. Revisa que sea la plantilla, guardada como .xlsx.")
+        return
+
+    html(mini_cards([("ALUMNAS NUEVAS", len(rev["nuevas"])), ("ASISTENCIAS", len(rev["asistencias"])),
+                     ("YA ESTABAN", rev["ya_estaban"]), ("POR REVISAR", len(rev["dudas"]))]))
+    for aviso in rev["avisos"]:
+        st.info(aviso)
+    cuantas = Counter(x["clave"] if not x["matricula"] else x["matricula"] for x in rev["asistencias"])
+    vista = [{"Alumna": a["Nombre"], "Teléfono": a["Telefono"], "Paquete": a["Paquete"] or "Sin paquete",
+              "Restantes": str(a["Clases_Restantes"]), "Vence": a["Vencimiento"], "Pago": a["Estatus_Pago"],
+              "Asistencias": cuantas[a["clave"]]} for a in rev["nuevas"]]
+    viejas = {x["matricula"]: x["nombre"] for x in rev["asistencias"] if x["matricula"]}
+    vista += [{"Alumna": nom, "Teléfono": "", "Paquete": f"Ya está en la app ({m})", "Restantes": "", "Vence": "", "Pago": "",
+               "Asistencias": cuantas[m]} for m, nom in viejas.items()]
+    if vista:
+        st.markdown("**Esto es lo que se va a subir**")
+        st.dataframe(pd.DataFrame(vista), width="stretch", hide_index=True)
+    if rev["dudas"]:
+        st.markdown("**Por revisar** (no se sube; corrígelo en tu Excel y vuelve a subir el archivo)")
+        st.dataframe(pd.DataFrame([{"Hoja": h, "Renglón": str(n), "Qué revisar": t} for h, n, t in rev["dudas"]]),
+                     width="stretch", hide_index=True)
+    if not vista:
+        st.info("No hay nada nuevo por subir en este archivo.")
+        return
+    if st.button("3. Subir a la app", type="primary", key="imp_subir", width="stretch"):
+        with st.spinner("Guardando..."):
+            mensaje = subir_historial(contenido)
+        st.session_state["imp_n"] = st.session_state.get("imp_n", 0) + 1  # deja limpio el cargador
+        terminar(mensaje)
+
+
+@en_orden
+def renovar_paquete(id_al, paquete, monto):
+    """Pago en el estudio: suma las clases que le quedaban y anota el ingreso. Regresa el nombre, o None si ya no está."""
+    idx = fila_alumna(id_al)
+    if idx is None:
+        return None
+    a, pq = df_hoja("alumnas").loc[idx], PAQUETES[paquete]
+    conserva = parse_int(a.get("Clases_Restantes", "")) or 0
+    actualizar_celdas("alumnas", idx + 2, {
+        "Estatus_Pago": "Pagado", "Paquete": paquete,
+        "Clases_Restantes": pq["clases"] + conserva,
+        "Vencimiento": str(hoy() + timedelta(days=pq["dias"]))})
+    datos.agregar_filas("finanzas", [
+        fila_finanza("Ingreso", f"Paquete {paquete}", "Paquete de clases", f"Pago {a['Nombre']}", monto, "Estudio")])
+    return a["Nombre"]
 
 
 def tab_alumnas(al):
@@ -1692,22 +1958,25 @@ def tab_alumnas(al):
             elif len(pin_final) < 4:
                 st.error("Escribe un teléfono (mínimo 4 dígitos) o un PIN de al menos 4 dígitos.")
             else:
-                nuevo_id = siguiente_id(al)
-                datos = {"ID": nuevo_id, "Nombre": nombre.strip(), "Telefono": tel.strip(),
+                refrescar("alumnas")
+                nuevo_id = siguiente_id(df_hoja("alumnas"))
+                nueva = {"ID": nuevo_id, "Nombre": nombre.strip(), "Telefono": tel.strip(),
                          "Estatus_Pago": "Pendiente", "PIN": pin_final}
                 if monto > 0:
                     pq = PAQUETES[paquete]
-                    datos.update({"Estatus_Pago": "Pagado", "Paquete": paquete, "Clases_Restantes": pq["clases"],
+                    nueva.update({"Estatus_Pago": "Pagado", "Paquete": paquete, "Clases_Restantes": pq["clases"],
                                   "Vencimiento": str(hoy() + timedelta(days=pq["dias"]))})
-                    hojas()["finanzas"].append_row(
-                        fila_finanza("Ingreso", f"Paquete {paquete}", "Paquete de clases", f"Pago {nombre.strip()}", monto, "Estudio"),
-                        value_input_option="RAW")
-                hojas()["alumnas"].append_row(fila_por_header("alumnas", datos), value_input_option="RAW")
+                    datos.agregar_filas("finanzas", [
+                        fila_finanza("Ingreso", f"Paquete {paquete}", "Paquete de clases", f"Pago {nombre.strip()}", monto, "Estudio")])
+                datos.agregar_filas("alumnas", [fila_por_header("alumnas", nueva)])
                 terminar(f"Alumna registrada: ID {nuevo_id} · PIN {pin_final}")
+
+    with st.expander("📥 Subir alumnas con su historial (Excel)", expanded=False):
+        seccion_importar()
 
     if al.empty:
         return
-    opciones = {f"{r['Nombre']} · {r['ID']}": idx for idx, r in al.iterrows()}
+    opciones = {f"{r['Nombre']} · {r['ID']}": str(r["ID"]).strip() for _, r in al.iterrows()}
 
     with st.expander("💳 Registrar pago / renovar paquete"):
         with st.form("form_pago", clear_on_submit=True):
@@ -1719,19 +1988,8 @@ def tab_alumnas(al):
             if monto <= 0:
                 st.error("Escribe el monto pagado.")
             else:
-                idx = opciones[sel]
-                a = al.loc[idx]
-                pq = PAQUETES[paquete]
-                rest = parse_int(a.get("Clases_Restantes", "")) or 0
-                conserva = rest
-                actualizar_celdas("alumnas", idx + 2, {
-                    "Estatus_Pago": "Pagado", "Paquete": paquete,
-                    "Clases_Restantes": pq["clases"] + conserva,
-                    "Vencimiento": str(hoy() + timedelta(days=pq["dias"]))})
-                hojas()["finanzas"].append_row(
-                    fila_finanza("Ingreso", f"Paquete {paquete}", "Paquete de clases", f"Pago {a['Nombre']}", monto, "Estudio"),
-                    value_input_option="RAW")
-                terminar(f"Pago registrado para {a['Nombre']}")
+                nombre = renovar_paquete(opciones[sel], paquete, monto)
+                terminar(f"Pago registrado para {nombre}" if nombre else "No encontré a esa alumna en la hoja. Recarga la página.")
 
     with st.expander("✏️ Cambiar estatus manualmente"):
         with st.form("form_estatus", clear_on_submit=True):
@@ -1739,8 +1997,11 @@ def tab_alumnas(al):
             nuevo = st.selectbox("Nuevo estatus", ["Pagado", "Pendiente", "Vencido"])
             enviar = st.form_submit_button("Actualizar estatus", width="stretch")
         if enviar:
-            a = al.loc[opciones[sel]]
-            actualizar_celdas("alumnas", opciones[sel] + 2, {"Estatus_Pago": nuevo})
+            idx = fila_alumna(opciones[sel])
+            if idx is None:
+                terminar("No encontré a esa alumna en la hoja. Recarga la página.")
+            a = df_hoja("alumnas").loc[idx]
+            actualizar_celdas("alumnas", idx + 2, {"Estatus_Pago": nuevo})
             falta = nuevo == "Pagado" and estado_alumna({**a.to_dict(), "Estatus_Pago": nuevo}) == "Sin paquete"
             terminar("Estatus actualizado. Para que pueda reservar, falta registrar su paquete." if falta
                      else "Estatus actualizado.")
@@ -1755,7 +2016,10 @@ def tab_alumnas(al):
             if len(p) < 4:
                 st.error("El PIN debe tener al menos 4 dígitos.")
             else:
-                actualizar_celdas("alumnas", opciones[sel] + 2, {"PIN": p})
+                idx = fila_alumna(opciones[sel])
+                if idx is None:
+                    terminar("No encontré a esa alumna en la hoja. Recarga la página.")
+                actualizar_celdas("alumnas", idx + 2, {"PIN": p})
                 terminar(f"PIN actualizado: {p}")
 
 
@@ -1773,16 +2037,13 @@ def reservas_afectadas(res, nombre, quitados=None) -> pd.DataFrame:
 
 def escribir_reservas(cambios: dict):
     """cambios: {índice: {columna: valor}}. Todo en una sola llamada a Google Sheets."""
-    header = leer("reservas")[0]
-    lote = [{"range": rowcol_to_a1(i + 2, header.index(c) + 1), "values": [[v]]}
-            for i, vals in cambios.items() for c, v in vals.items()]
-    if lote:
-        hojas()["reservas"].batch_update(lote, value_input_option="RAW")
+    datos.actualizar("reservas", {i + 2: vals for i, vals in cambios.items()})
 
 
+@en_orden
 def pasar_reservas(nombre, quitados, destino):
     """Pasa las clases a otra instructora. Si en una clase no caben todas, no la mueve. Regresa (movidas, sin_lugar)."""
-    refrescar()
+    refrescar("reservas")
     res = df_hoja("reservas")
     cambios, sin_lugar = {}, 0
     for (fecha, hora), g in reservas_afectadas(res, nombre, quitados).groupby(["Fecha", "Hora"]):
@@ -1791,22 +2052,20 @@ def pasar_reservas(nombre, quitados, destino):
             continue
         cambios.update({i: {"Instructor": destino, "Origen": "Avisar cambio"} for i in g.index})
     escribir_reservas(cambios)
-    refrescar()
     return len(cambios), sin_lugar
 
 
+@en_orden
 def cancelar_reservas(nombre, quitados) -> int:
     """Cancela las clases y devuelve la clase a quien ya la tenía descontada (la lista de espera no descuenta)."""
-    refrescar()
+    refrescar("reservas", "alumnas")
     g = reservas_afectadas(df_hoja("reservas"), nombre, quitados)
     escribir_reservas({i: {"Estatus": "Cancelada", "Origen": "Avisar cancelación"} for i in g.index})
     if len(g):
         conf = g[g["Estatus"] == "Confirmada"]
         # Se suma por alumna, para que quien tenía varias clases recupere todas
         for (id_al, alumna), n in conf.groupby(["ID_Alumna", "Alumna"]).size().items():
-            refrescar()
             ajustar_clases(id_al, alumna, int(n))
-    refrescar()
     return len(g)
 
 
@@ -1938,9 +2197,8 @@ def tab_equipo(res):
             elif nombre.lower() in ("todas", "estudio", "contador", "n/a"):
                 st.error("Ese nombre lo usa la app para otra cosa. Escribe otro.")
             else:
-                hojas()["instructoras"].append_row(
-                    fila_por_header("instructoras", {"Nombre": nombre, "Estatus": "Activa", "Horario": texto_horario(turnos), **montos}),
-                    value_input_option="RAW")
+                datos.agregar_filas("instructoras", [
+                    fila_por_header("instructoras", {"Nombre": nombre, "Estatus": "Activa", "Horario": texto_horario(turnos), **montos})])
                 for k in [k for k in st.session_state if str(k).startswith("eq_nuevo")]:
                     del st.session_state[k]
                 terminar(f"{nombre} ya está en el equipo." + ("" if turnos else " Falta asignarle horario."))
@@ -1962,7 +2220,7 @@ def tab_equipo(res):
     if guardar:
         valores = {"Horario": texto_horario(turnos), **montos}
         quitados = e["horario"] - turnos
-        refrescar()
+        refrescar("reservas")
         st.session_state["eq_version"] = v + 1
         if quitados and not reservas_afectadas(df_hoja("reservas"), nombre, quitados).empty:
             st.session_state["eq_pend"] = {"nombre": nombre, "baja": False, "quitados": quitados, "valores": valores}
@@ -2002,37 +2260,28 @@ def tab_finanzas():
 
     st.markdown("<br>", unsafe_allow_html=True)
     if st.button("Guardar Movimiento", width="stretch"):
-        hojas()["finanzas"].append_row(
-            fila_finanza(tipo, tipo_clase, categoria, f"App - {categoria}", monto, instructor), value_input_option="RAW")
+        datos.agregar_filas("finanzas", [fila_finanza(tipo, tipo_clase, categoria, f"App - {categoria}", monto, instructor)])
         terminar("¡Movimiento guardado con éxito!")
 
     if pagos_activos():
         html(f"<hr style='border-color:{CREMA_OSCURO};margin:20px 0;'>")
-        pagos.seccion_pagos_duena(hojas()["pagos"], al_aprobar=activar_pago_en_linea)
+        pagos.seccion_pagos_duena(datos.HojaDirecta("pagos"), al_aprobar=activar_pago_en_linea)
 
 
-def tab_datos(fin, res):
-    if fin.empty or "Monto_Num" not in fin.columns:
-        st.info("Aún no hay registros suficientes para mostrar gráficas y datos.")
-        return
+@por_hoja("finanzas")
+def grafica_por_mes():
+    return grafica_mensual(preparar_fin())
 
-    html(titulo("ANÁLISIS VISUAL DE GASTOS E INGRESOS"))
-    meses = sorted(fin["Mes"].unique(), reverse=True)
-    periodo = st.selectbox("Periodo", ["Todos"] + meses)
+
+@por_hoja("finanzas", "reservas")
+def graficas_periodo(periodo: str) -> list:
+    """[(título, gráfica)] de ese mes, o de todo."""
+    fin, res, lista = preparar_fin(), df_hoja("reservas"), []
     df_p = fin if periodo == "Todos" else fin[fin["Mes"] == periodo]
-
-    if fin["Mes"].nunique() > 0:
-        st.markdown(f"<p style='font-size:0.9rem;color:{GUINDA};font-weight:600;margin-bottom:6px;'>Ingresos vs Gastos por mes</p>",
-                    unsafe_allow_html=True)
-        st.altair_chart(grafica_mensual(fin), width="stretch", theme=None)
-
-    gastos = df_p[df_p["Tipo"] == "Gasto"]
-    ingresos = df_p[df_p["Tipo"] == "Ingreso"]
+    gastos, ingresos = df_p[df_p["Tipo"] == "Gasto"], df_p[df_p["Tipo"] == "Ingreso"]
 
     def seccion(texto, serie, color, fmt="$,.0f"):
-        st.markdown(f"<p style='font-size:0.9rem;color:{GUINDA};font-weight:600;margin:15px 0 6px 0;'>{texto}</p>",
-                    unsafe_allow_html=True)
-        st.altair_chart(grafica_barras(serie, color, fmt), width="stretch", theme=None)
+        lista.append((texto, grafica_barras(serie, color, fmt)))
 
     if not gastos.empty and "Categoria" in gastos.columns:
         seccion("Distribución de gastos por categoría", gastos.groupby("Categoria")["Monto_Num"].sum(), GUINDA)
@@ -2048,8 +2297,33 @@ def tab_datos(fin, res):
         if periodo != "Todos":
             conf = conf[conf["Fecha"].str[:7] == periodo]
         if not conf.empty:
-            seccion("Horarios más populares (reservas)", conf.groupby("Hora").size(), GUINDA, ",.0f")
-            seccion("Reservas por instructora", conf.groupby("Instructor").size(), ROSA_PALO, ",.0f")
+            con_hora = conf[conf["Hora"] != ""]  # el historial puede no traer hora
+            if not con_hora.empty:
+                seccion("Horarios más populares (reservas)", con_hora.groupby("Hora").size(), GUINDA, ",.0f")
+            if (conf["Instructor"] != "").any():
+                seccion("Reservas por instructora", conf[conf["Instructor"] != ""].groupby("Instructor").size(), ROSA_PALO, ",.0f")
+    return lista
+
+
+def tab_datos(fin):
+    if fin.empty or "Monto_Num" not in fin.columns:
+        st.info("Aún no hay registros suficientes para mostrar gráficas y datos.")
+        return
+
+    html(titulo("ANÁLISIS VISUAL DE GASTOS E INGRESOS"))
+    meses = sorted(fin["Mes"].unique(), reverse=True)
+    periodo = st.selectbox("Periodo", ["Todos"] + meses)
+    df_p = fin if periodo == "Todos" else fin[fin["Mes"] == periodo]
+
+    if fin["Mes"].nunique() > 0:
+        st.markdown(f"<p style='font-size:0.9rem;color:{GUINDA};font-weight:600;margin-bottom:6px;'>Ingresos vs Gastos por mes</p>",
+                    unsafe_allow_html=True)
+        st.altair_chart(grafica_por_mes(), width="stretch", theme=None)
+
+    for texto, grafica in graficas_periodo(periodo):
+        st.markdown(f"<p style='font-size:0.9rem;color:{GUINDA};font-weight:600;margin:15px 0 6px 0;'>{texto}</p>",
+                    unsafe_allow_html=True)
+        st.altair_chart(grafica, width="stretch", theme=None)
 
     html(f"<hr style='border-color:{CREMA_OSCURO};margin:20px 0;'>")
     html(titulo("HISTORIAL FINANCIERO Y FILTROS"))
@@ -2088,7 +2362,7 @@ def vista_admin():
     elif seccion == secciones[4]:
         tab_finanzas()
     else:
-        tab_datos(fin, res)
+        tab_datos(fin)
 
     st.markdown("<br>", unsafe_allow_html=True)
     if st.button("Cerrar sesión de administrador", width="stretch"):
@@ -2100,7 +2374,7 @@ def vista_admin():
 # 8. EJECUCIÓN PRINCIPAL
 # ------------------------------------------------------------------
 try:
-    hojas()
+    datos.precargar()  # mientras escriben su matrícula, los datos ya vienen en camino
 
     html(f"""<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:15px;">
 <div><h2 style="margin:0;color:{GUINDA};font-size:1.7rem;font-weight:800;letter-spacing:1px;">STTOICA STUDIO</h2>
@@ -2113,7 +2387,7 @@ try:
     # Si la alumna viene regresando de Mercado Pago (?payment_id=...), verificar y anotar el pago
     if pagos_activos():
         entrar_con_pase()
-        pagos.procesar_regreso(hojas()["pagos"], al_aprobar=activar_pago_en_linea)
+        pagos.procesar_regreso(datos.HojaDirecta("pagos"), al_aprobar=activar_pago_en_linea, por_detras=datos.por_detras)
 
     modo = st.radio("¿Cómo deseas ingresar?", ["Soy Alumna", "Administrador"], horizontal=True, width="stretch", key="modo")
     st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
@@ -2126,5 +2400,7 @@ try:
         if acceso_admin():
             vista_admin()
 
-except Exception as e:
-    st.error(f"Error de conexión: {e}")
+except Exception:
+    log.exception("Error en la app")  # el detalle completo queda en Manage app → Logs
+    st.error("No pudimos conectar en este momento. Espera unos segundos y recarga la página. "
+             "Si sigue igual, avísale al estudio.")

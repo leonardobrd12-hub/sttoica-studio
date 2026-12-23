@@ -1,19 +1,23 @@
 """
 Tarjetas de Sttoica Studio para historias de Instagram (1080 x 1920).
 
-- calendario_png: los días que la alumna vino en el mes.
-- estilos_foto y editor_foto_html: la foto de la alumna con los datos de su última clase. La tarjeta se arma
-  en su celular; la foto no se sube ni se guarda en ningún lado.
+- piezas_calendario: los días que la alumna vino en el mes ("Mi mes").
+- piezas_foto: los diseños para poner sobre su foto, con los datos de su última clase.
+- editor_html: arma la tarjeta en el navegador de la alumna. La foto no se sube ni se guarda en ningún lado.
+
+Cada dato que puede ponerse o quitarse (clases totales, clases del mes, racha) va dibujado aparte, en todas sus
+combinaciones, para que elegir sea inmediato en el celular.
 """
 import base64
 import calendar
 import json
 from io import BytesIO
+from itertools import combinations
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-VERSION = 6  # app_prueba.py revisa este número para no quedarse con una versión vieja en memoria
+VERSION = 7  # app_prueba.py revisa este número para no quedarse con una versión vieja en memoria
 ANCHO, ALTO = 1080, 1920
 GUINDA, CREMA, ROSA = "#4A1525", "#F8F6F0", "#E7BBC5"
 GUINDA_SUAVE, GRIS_ROSA, LINEA = "#6E4450", "#7D5F67", "#8A4A5B"
@@ -26,7 +30,7 @@ CARPETA = Path(__file__).parent
 ZONA_ARCO = (150, 270, 780, 980)  # x, y, ancho y alto de la foto en el estilo Arco
 
 
-ALTO_COMPARTIR = 215  # px que ocupa boton_compartir_html en la página
+ALTO_EDITOR, ALTO_MES = 1000, 860  # px que ocupa editor_html con foto y sin foto; si el navegador lo permite, se ajusta solo
 # Una página web no puede entregarle la imagen a Instagram (eso solo lo hacen las apps instaladas): el botón abre la cámara
 # de historias y la alumna elige la tarjeta de su galería. Solo sale en celulares.
 AYUDA_INSTAGRAM = """
@@ -99,18 +103,71 @@ def _emoji(d, x, y, emoji, tam, color):
         pass  # sin el archivo de emojis, sale solo la frase
 
 
-def _png(img) -> bytes:
+class _Lienzo:
+    """Un pedazo transparente de la tarjeta donde solo van textos. Se dibuja con las coordenadas de la tarjeta completa."""
+
+    def __init__(self, x, y, ancho, alto):
+        self.x, self.y = x, y
+        self.img = Image.new("RGBA", (ancho, alto), (0, 0, 0, 0))
+        self._regla = ImageDraw.Draw(Image.new("L", (1, 1)))
+
+    def textlength(self, texto, font):
+        return self._regla.textlength(texto, font=font)
+
+    def text(self, xy, texto, font, fill, anchor):
+        # Cada texto en su propia capa de color, para que las orillas no salgan oscuras
+        molde = Image.new("L", self.img.size, 0)
+        ImageDraw.Draw(molde).text((xy[0] - self.x, xy[1] - self.y), texto, font=font, fill=255, anchor=anchor)
+        capa = Image.new("RGBA", self.img.size, fill)
+        capa.putalpha(molde)
+        self.img.alpha_composite(capa)
+
+
+def _en_datos(img) -> str:
+    """La imagen lista para ponerla en la página, sin perder calidad."""
     salida = BytesIO()
-    img.convert("RGB").save(salida, "PNG")
-    return salida.getvalue()
+    img.save(salida, "WEBP", lossless=True, method=2)
+    return "data:image/webp;base64," + base64.b64encode(salida.getvalue()).decode()
 
 
-def calendario_png(nombre: str, anio: int, mes: int, nombre_mes: str, fechas: list) -> bytes:
-    """fechas: una por cada clase a la que asistió (si vino dos veces en un día, la fecha se repite)."""
+def _grupo(caja, usa, dibujar) -> dict:
+    """
+    Una zona de la tarjeta que cambia según los datos elegidos. caja: x, y, ancho y alto.
+    usa: los datos de los que depende. dibujar(lienzo, ver) recibe el conjunto de los que se muestran.
+    """
+    variantes = {}
+    for k in range(len(usa) + 1):
+        for ver in combinations(usa, k):
+            lienzo = _Lienzo(*caja)
+            dibujar(lienzo, set(ver))
+            variantes[",".join(ver)] = _en_datos(lienzo.img) if lienzo.img.getbbox() else ""
+    return {"x": caja[0], "y": caja[1], "usa": list(usa), "v": variantes}
+
+
+def _opciones(datos) -> list:
+    """Los botones para elegir: [{clave, texto}]. La racha solo se ofrece si hay."""
+    lista = [("total", "Clases totales"), ("mes", "Clases del mes"), ("racha", "Racha")]
+    return [{"clave": c, "texto": t} for c, t in lista if datos.get(c)]
+
+
+def _principal(datos, orden, ver):
+    """El primer dato elegido va en grande y los demás en una línea: (número, etiqueta, [resto])."""
+    formas = {"total": ("clase con Sttoica", "clases con Sttoica", "{} en total"),
+              "mes": ("clase este mes", "clases este mes", "{} este mes"),
+              "racha": ("semana seguida", "semanas seguidas", "{}")}
+    elegidos = [c for c in orden if c in ver]
+    if not elegidos:
+        return None, "", []
+    n = datos[elegidos[0]]
+    resto = [_semanas(datos[c]) if c == "racha" else formas[c][2].format(datos[c]) for c in elegidos[1:]]
+    return n, formas[elegidos[0]][n != 1], resto
+
+
+def piezas_calendario(nombre: str, anio: int, mes: int, nombre_mes: str, dias, total: int = 0, racha: int = 0) -> dict:
+    """dias: el número de día de cada clase del mes (si vino dos veces en un día, se repite). total y racha: 0 = no se ofrecen."""
     img = Image.new("RGB", (ANCHO, ALTO), CREMA)
     d = ImageDraw.Draw(img)
-    del_mes = [f for f in fechas if (f.year, f.month) == (anio, mes)]
-    vino, n = {f.day for f in del_mes}, len(del_mes)
+    vino, n = set(dias), len(dias)
 
     titulo = nombre_mes.capitalize()
     d.text((84, 408), titulo, font=_ajustar(d, titulo, _titular, 188, 910), fill=GUINDA, anchor="ls")
@@ -138,22 +195,30 @@ def calendario_png(nombre: str, anio: int, mes: int, nombre_mes: str, fechas: li
             d.text((x, y), str(dia), font=_sans(46, 800 if dia in vino else 400),
                    fill="#FFFFFF" if dia in vino else GRIS_ROSA, anchor="mm")
 
-    f = _sans(230, 800)
-    d.text((82, 1562), str(n), font=f, fill=GUINDA, anchor="ls")
-    x = 82 + d.textlength(str(n), font=f) + 22
-    d.text((x, 1504), "clase" if n == 1 else "clases", font=_sans(50, 600), fill=GUINDA, anchor="ls")
-    d.text((x, 1562), "este mes", font=_sans(50, 600), fill=GUINDA, anchor="ls")
+    datos = {"total": total, "mes": n, "racha": racha}
     emoji, frase = frase_del_mes(n)
-    _emoji(d, 990 - d.textlength(frase, font=_sans(56, 800)) / 2, 1470, emoji, 112, GUINDA)
-    d.text((990, 1562), frase, font=_sans(56, 800), fill=GUINDA, anchor="rs")
+
+    def cifras(z, ver):
+        numero, etiqueta, resto = _principal(datos, ("mes", "total", "racha"), ver)
+        base = 1502 if resto else 1562
+        if numero is not None:
+            f = _sans(190 if resto else 230, 800)
+            z.text((82, base), str(numero), font=f, fill=GUINDA, anchor="ls")
+            x = 82 + z.textlength(str(numero), font=f) + 22
+            arriba, abajo = etiqueta.split(" ", 1)
+            z.text((x, base - 58), arriba, font=_sans(50, 600), fill=GUINDA, anchor="ls")
+            z.text((x, base), abajo, font=_sans(50, 600), fill=GUINDA, anchor="ls")
+        if resto:
+            linea = ", ".join(resto)
+            z.text((90, 1584), linea, font=_ajustar(z, linea, lambda t: _sans(t, 500), 44, 900), fill=GUINDA_SUAVE, anchor="ls")
+        _emoji(z, 990 - z.textlength(frase, font=_sans(56, 800)) / 2, base - 92, emoji, 96 if resto else 112, GUINDA)
+        z.text((990, base), frase, font=_sans(56, 800), fill=GUINDA, anchor="rs")
+
     _marca(d, 90, 1660, 40, GUINDA)
-    return _png(img)
-
-
-def _png_transparente(img) -> bytes:
-    salida = BytesIO()
-    img.save(salida, "PNG", compress_level=9)
-    return salida.getvalue()
+    opciones = _opciones(datos)
+    return {"opciones": opciones, "inicial": ["mes"], "estilos": [
+        {"nombre": "Mi mes", "zona": [0, 0, ANCHO, ALTO], "capa": _en_datos(img),
+         "grupos": [_grupo((70, 1310, 940, 300), [o["clave"] for o in opciones], cifras)]}]}
 
 
 def _semanas(racha: int) -> str:
@@ -174,7 +239,11 @@ def _degradado(puntos, color):
     return img
 
 
-def _estilo_recuadro(total, este_mes, racha, fecha, nombre):
+def _titulo_clase(total, ver) -> str:
+    return f"Clase {total}, hecha." if "total" in ver else "¡Clase hecha!"
+
+
+def _estilo_recuadro(total, este_mes, racha, fecha, nombre, usa):
     x, y, ancho, alto = 80, 1160, 920, 500
     molde = Image.new("L", (ancho * 2, alto * 2), 0)
     ImageDraw.Draw(molde).rounded_rectangle((0, 0, ancho * 2 - 1, alto * 2 - 1), radius=96, fill=255)
@@ -182,25 +251,31 @@ def _estilo_recuadro(total, este_mes, racha, fecha, nombre):
     d = ImageDraw.Draw(placa)
     _marca(d, 56, 92, 38, CREMA)
     d.text((ancho - 56, 92), fecha["corta"], font=_sans(32), fill=ROSA, anchor="rs")
-    titulo = f"Clase {total}, hecha."
-    d.text((54, 224), titulo, font=_ajustar(d, titulo, lambda t: _sans(t, 800), 96, ancho - 112), fill=CREMA, anchor="ls")
     d.line((56, 276, ancho - 56, 276), fill=LINEA, width=3)
-    datos = [(str(este_mes), "este mes")]
-    if racha:
-        datos.append((str(racha), "semana seguida" if racha == 1 else "semanas seguidas"))
-    for (valor, etiqueta), cx in zip(datos, (56, 266)):
-        d.text((cx, 368), valor, font=_sans(62, 800), fill=CREMA, anchor="ls")
-        d.text((cx, 420), etiqueta, font=_sans(34), fill=ROSA, anchor="ls")
     emoji, frase = frase_del_mes(este_mes)  # la misma frase que sale en "Mi mes"
     fuente = _ajustar(d, frase, lambda t: _sans(t, 800), 46, 268)
     d.text((596, 420), frase, font=fuente, fill=CREMA, anchor="ls")
     _emoji(d, 596 + d.textlength(frase, font=fuente) / 2, 364, emoji, 76, ROSA)
     img = Image.new("RGBA", (ANCHO, ALTO), (0, 0, 0, 0))
     img.paste(placa, (x, y), molde.resize((ancho, alto), Image.LANCZOS))
-    return img
+
+    def titulo(z, ver):
+        t = _titulo_clase(total, ver)
+        z.text((x + 54, y + 224), t, font=_ajustar(z, t, lambda n: _sans(n, 800), 96, ancho - 112), fill=CREMA, anchor="ls")
+
+    def cifras(z, ver):
+        datos = [(este_mes, "este mes")] if "mes" in ver else []
+        if "racha" in ver:
+            datos.append((racha, "semana seguida" if racha == 1 else "semanas seguidas"))
+        for (valor, etiqueta), cx in zip(datos, (x + 56, x + 266)):
+            z.text((cx, y + 368), str(valor), font=_sans(62, 800), fill=CREMA, anchor="ls")
+            z.text((cx, y + 420), etiqueta, font=_sans(34), fill=ROSA, anchor="ls")
+
+    return img, [_grupo((x + 40, y + 130, 840, 130), usa(["total"]), titulo),
+                 _grupo((x + 40, y + 300, 550, 140), usa(["mes", "racha"]), cifras)]
 
 
-def _estilo_arco(total, este_mes, racha, fecha, nombre):
+def _estilo_arco(total, este_mes, racha, fecha, nombre, usa):
     img = Image.new("RGB", (ANCHO, ALTO), CREMA)
     d = ImageDraw.Draw(img)
     x, y, w, h = ZONA_ARCO
@@ -215,84 +290,119 @@ def _estilo_arco(total, este_mes, racha, fecha, nombre):
 
     img.paste(GUINDA, (0, 0), arco(30))
     img.paste(CREMA, (0, 0), arco(25))
-    titulo = f"Clase {total}, hecha."
-    d.text((122, 1414), titulo, font=_ajustar(d, titulo, _titular, 104, 740), fill=GUINDA, anchor="ls")
-    d.text((122, 1500), f"{este_mes} {'clase' if este_mes == 1 else 'clases'} este mes", font=_sans(42, 500), fill=GUINDA_SUAVE, anchor="ls")
-    if racha:
-        d.text((122, 1556), _semanas(racha), font=_sans(42, 500), fill=GUINDA_SUAVE, anchor="ls")
     emoji, frase = frase_del_mes(este_mes)
     d.text((958, 1576), frase, font=_sans(46, 800), fill=GUINDA, anchor="rs")
     _emoji(d, 958 - d.textlength(frase, font=_sans(46, 800)) / 2, 1512, emoji, 84, GUINDA)
     _marca(d, 122, 1650, 38, GUINDA)
     d.text((958, 1650), fecha["corta"], font=_sans(34), fill=GUINDA_SUAVE, anchor="rs")
     img.putalpha(ImageOps.invert(arco(0)))  # hueco por donde se ve la foto
-    return img
+
+    def titulo(z, ver):
+        t = _titulo_clase(total, ver)
+        z.text((122, 1414), t, font=_ajustar(z, t, _titular, 104, 740), fill=GUINDA, anchor="ls")
+
+    def cifras(z, ver):
+        lineas = [f"{este_mes} {'clase' if este_mes == 1 else 'clases'} este mes"] if "mes" in ver else []
+        lineas += [_semanas(racha)] if "racha" in ver else []
+        for i, linea in enumerate(lineas):
+            z.text((122, 1500 + 56 * i), linea, font=_sans(42, 500), fill=GUINDA_SUAVE, anchor="ls")
+
+    return img, [_grupo((110, 1310, 780, 140), usa(["total"]), titulo),
+                 _grupo((110, 1455, 560, 120), usa(["mes", "racha"]), cifras)]
 
 
-def _estilo_portada(total, este_mes, racha, fecha, nombre):
+def _estilo_portada(total, este_mes, racha, fecha, nombre, usa):
     img = _degradado([(0, .72), (.3, 0), (.5, 0), (.72, .82), (1, .9)], "#2B0912")
     d = ImageDraw.Draw(img)
     d.text((68, 238), f"Edición de {fecha['mes']}", font=_sans(36, 600), fill=CREMA, anchor="ls")
-    d.text((1012, 238), f"Núm. {total}", font=_sans(36, 600), fill=CREMA, anchor="rs")
     d.text((60, 438), "STTOICA", font=_ajustar(d, "STTOICA", _titular, 236, 956), fill=CREMA, anchor="ls")
     titulo = f"{nombre}, {frase_del_mes(este_mes)[1].lower()}"
     d.text((68, 1330), titulo, font=_ajustar(d, titulo, _titular, 118, 944), fill=CREMA, anchor="ls")
     d.line((68, 1390, 1012, 1390), fill=ROSA, width=3)
-    d.text((68, 1466), "1 clase" if este_mes == 1 else f"{este_mes} clases", font=_sans(44, 800), fill=CREMA, anchor="ls")
-    d.text((68, 1520), f"en {fecha['mes']}", font=_sans(44), fill=CREMA, anchor="ls")
-    if racha:
-        d.text((564, 1466), "1 semana" if racha == 1 else f"{racha} semanas", font=_sans(44, 800), fill=CREMA, anchor="ls")
-        d.text((564, 1520), "seguida" if racha == 1 else "seguidas", font=_sans(44), fill=CREMA, anchor="ls")
-    d.text((68, 1626), f"Clase {total}, hecha.", font=_sans(44, 800), fill=ROSA, anchor="ls")
     _logo(d, 902, 1652, 130, CREMA)
-    return img
+
+    def numero(z, ver):
+        if ver:
+            z.text((1012, 238), f"Núm. {total}", font=_sans(36, 600), fill=CREMA, anchor="rs")
+
+    def cifras(z, ver):
+        datos = [("1 clase" if este_mes == 1 else f"{este_mes} clases", f"en {fecha['mes']}")] if "mes" in ver else []
+        if "racha" in ver:
+            datos.append(("1 semana", "seguida") if racha == 1 else (f"{racha} semanas", "seguidas"))
+        for (valor, etiqueta), cx in zip(datos, (68, 564)):
+            z.text((cx, 1466), valor, font=_sans(44, 800), fill=CREMA, anchor="ls")
+            z.text((cx, 1520), etiqueta, font=_sans(44), fill=CREMA, anchor="ls")
+
+    def cierre(z, ver):
+        z.text((68, 1626), _titulo_clase(total, ver), font=_sans(44, 800), fill=ROSA, anchor="ls")
+
+    return img, [_grupo((700, 190, 330, 70), usa(["total"]), numero),
+                 _grupo((60, 1420, 960, 120), usa(["mes", "racha"]), cifras),
+                 _grupo((60, 1580, 760, 65), usa(["total"]), cierre)]
 
 
-def _estilo_numero(total, este_mes, racha, fecha, nombre):
+def _estilo_numero(total, este_mes, racha, fecha, nombre, usa):
     img = _degradado([(0, .6), (.26, 0), (.42, 0), (.72, .9), (1, 1)], GUINDA)
     d = ImageDraw.Draw(img)
     _marca(d, 80, 300, 44, CREMA)
-    d.text((66, 1502), str(total), font=_ajustar(d, str(total), lambda t: _sans(t, 800), 430, 580), fill=CREMA, anchor="ls")
-    d.text((80, 1576), "clase con Sttoica" if total == 1 else "clases con Sttoica", font=_sans(58, 800), fill=CREMA, anchor="ls")
-    d.text((80, 1640), f"{este_mes} este mes" + (f", {_semanas(racha)}" if racha else ""), font=_sans(42, 500), fill=ROSA, anchor="ls")
     d.text((1000, 1640), fecha["mini"], font=_sans(42, 500), fill=ROSA, anchor="rs")
     emoji, frase = frase_del_mes(este_mes)
     d.text((1000, 1474), frase, font=_sans(58, 800), fill=CREMA, anchor="rs")
     _emoji(d, 1000 - d.textlength(frase, font=_sans(58, 800)) / 2, 1394, emoji, 116, ROSA)
-    return img
+    datos = {"total": total, "mes": este_mes, "racha": racha}
+
+    def cifras(z, ver):
+        numero, etiqueta, resto = _principal(datos, ("total", "mes", "racha"), ver)
+        if numero is None:
+            z.text((80, 1576), "¡Clase hecha!", font=_sans(84, 800), fill=CREMA, anchor="ls")
+            return
+        z.text((66, 1502), str(numero), font=_ajustar(z, str(numero), lambda t: _sans(t, 800), 430, 580), fill=CREMA, anchor="ls")
+        z.text((80, 1576), etiqueta, font=_sans(58, 800), fill=CREMA, anchor="ls")
+        z.text((80, 1640), ", ".join(resto), font=_sans(42, 500), fill=ROSA, anchor="ls")
+
+    return img, [_grupo((50, 1170, 760, 500), usa(["total", "mes", "racha"]), cifras)]
 
 
-def estilos_foto(total: int, este_mes: int, racha: int, fecha: dict, nombre: str) -> list:
+def piezas_foto(total: int, este_mes: int, racha: int, fecha: dict, nombre: str) -> dict:
     """
-    Los diseños para poner sobre la foto: [{nombre, capa, zona}]. capa es un PNG transparente y zona,
-    la parte de la tarjeta que cubre la foto. fecha: {"corta": "Mar 22 de diciembre", "mini": "22 dic", "mes": "diciembre"}.
+    Los diseños para poner sobre la foto. zona es la parte de la tarjeta que cubre la foto y capa, lo que no cambia.
+    fecha: {"corta": "Mar 22 de diciembre", "mini": "22 dic", "mes": "diciembre"}.
     """
+    opciones = _opciones({"total": total, "mes": este_mes, "racha": racha})
+    hay = [o["clave"] for o in opciones]
     completa = (0, 0, ANCHO, ALTO)
-    lista = [("Recuadro", _estilo_recuadro, completa), ("Arco", _estilo_arco, ZONA_ARCO),
-             ("Portada", _estilo_portada, completa), ("Número", _estilo_numero, completa)]
-    return [{"nombre": n, "zona": zona, "capa": _png_transparente(hacer(total, este_mes, racha, fecha, nombre))}
-            for n, hacer, zona in lista]
+    estilos = []
+    for titulo, hacer, zona in [("Recuadro", _estilo_recuadro, completa), ("Arco", _estilo_arco, ZONA_ARCO),
+                                ("Portada", _estilo_portada, completa), ("Número", _estilo_numero, completa)]:
+        img, grupos = hacer(total, este_mes, racha, fecha, nombre, lambda claves: [c for c in claves if c in hay])
+        estilos.append({"nombre": titulo, "zona": zona, "capa": _en_datos(img), "grupos": grupos})
+    return {"opciones": opciones, "inicial": hay, "estilos": estilos}
 
 
-ALTO_EDITOR = 880  # px que ocupa editor_foto_html en la página
-
-
-def editor_foto_html(estilos: list, nombre_archivo: str) -> str:
+def editor_html(piezas: dict, nombre_archivo: str, clave: str, con_foto: bool = True) -> str:
     """
-    Toma o elige la foto, la acomoda y arma la tarjeta en el navegador de la alumna.
-    La foto nunca sale de su celular: por eso es rápido y no hay nada que guardar.
+    Arma la tarjeta en el navegador de la alumna: elegir datos, diseño y foto es inmediato.
+    La foto nunca sale de su celular. clave: su matrícula, para que lo elegido no se mezcle con lo de otra alumna.
     """
-    datos = [{"nombre": e["nombre"], "zona": e["zona"], "capa": base64.b64encode(e["capa"]).decode()} for e in estilos]
-    cambios = {"__ESTILOS__": json.dumps(datos), "__NOMBRE__": json.dumps(nombre_archivo)}
+    cambios = {"__DATOS__": json.dumps(piezas), "__NOMBRE__": json.dumps(nombre_archivo), "__CLAVE__": json.dumps(clave),
+               "__CON_FOTO__": json.dumps(con_foto)}
     pagina = EDITOR
-    for clave, valor in cambios.items():
-        pagina = pagina.replace(clave, valor)
-    return pagina + AYUDA_INSTAGRAM
+    for marca, valor in cambios.items():
+        pagina = pagina.replace(marca, valor.replace("</", "<\\/"))
+    return pagina + AYUDA_INSTAGRAM + AJUSTE
+
+
+# Si el navegador lo permite, el recuadro toma justo el alto que necesita
+AJUSTE = """<script>try {
+  const marco = window.frameElement, mide = () => { marco.style.height = document.body.scrollHeight + 4 + "px"; };
+  if (marco) { new ResizeObserver(mide).observe(document.body); mide(); }
+} catch (_) {}</script>"""
 
 
 EDITOR = """
 <style>
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;font:16px -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#2C2A29;text-align:center}
 .b{display:block;width:100%;padding:13px 16px;border-radius:999px;border:1px solid #4A1525;font:inherit;font-weight:700;
 background:#4A1525;color:#fff;cursor:pointer;margin:0 0 10px;-webkit-appearance:none}
@@ -309,18 +419,45 @@ font:inherit;font-size:13px;font-weight:700;cursor:pointer;-webkit-appearance:no
 .e button:focus-visible{outline:3px solid #B07A8A;outline-offset:2px}
 .z{display:flex;align-items:center;gap:12px;font-size:14px;height:44px;margin-bottom:4px}
 .z input{flex:1;accent-color:#4A1525;height:44px}
+.r{text-align:left;margin:0 0 12px}
+.r p{margin:0 0 8px;font-size:15px}
+.r div{display:flex;flex-wrap:wrap;gap:6px}
+.r button{flex:1 1 0;min-width:0;min-height:46px;padding:4px 6px;line-height:1.2;border-radius:16px;border:1px solid #DED7CB;background:#fff;color:#4A1525;font:inherit;
+font-size:13.5px;cursor:pointer;-webkit-appearance:none;touch-action:manipulation}
+.r button[aria-pressed=true]{background:#F0DCE1;border-color:#4A1525;font-weight:700}
+.r button[aria-pressed=true]::before{content:"✓ "}
+.r button:focus-visible{outline:3px solid #B07A8A;outline-offset:2px}
+.t{display:flex;gap:8px;position:relative}
+.t #l{flex:1}
+.t #q{flex:none;width:48px;padding:0;font-size:19px}
+#h{text-align:left;background:#F1ECE4;border-radius:18px;padding:12px 16px;margin:0 0 10px;font-size:14.5px;line-height:1.4;color:#2C2A29}
+#h ol{margin:0;padding-left:20px}
+#h li+li{margin-top:5px}
 #a{font-size:13px;color:#6E4450;min-height:36px;margin:0}
 </style>
-<input type="file" id="f" accept="image/*"><label class="b" for="f" id="l">Tomar o elegir foto</label>
+<div class="r" id="r" hidden><p id="rt">Elige qué mostrar</p><div id="rb" role="group" aria-labelledby="rt"></div></div>
+<div class="t" id="t"><input type="file" id="f" accept="image/*"><label class="b" for="f" id="l">Tomar o elegir foto</label>
+<button type="button" class="b c" id="q" aria-expanded="false" aria-controls="h" aria-label="Ayuda para poner tu foto">?</button></div>
+<div id="h" hidden><ol><li>Toca <b>Tomar o elegir foto</b> y usa la cámara o tu galería.</li>
+<li>Muévela con un dedo. Con dos dedos la acercas o alejas.</li>
+<li>Elige el diseño y los datos que quieres mostrar.</li>
+<li>Toca <b>Compartir</b> y elige Instagram.</li></ol></div>
 <div class="e" id="e" role="group" aria-label="Diseño de la tarjeta"></div>
 <canvas id="v" width="1080" height="1920" tabindex="0" aria-label="Vista previa de tu tarjeta. Con foto, muévela con el dedo o las flechas."></canvas>
-<label class="z">Acercar <input type="range" id="z" min="1" max="3" step="any" value="1" disabled></label>
+<label class="z" id="zl">Acercar <input type="range" id="z" min="1" max="3" step="any" value="1" disabled></label>
 <button class="b" id="c" disabled>Compartir</button>
 <button class="b c" id="d" disabled>Descargar imagen</button>
 <p id="a" role="status">Tu foto no sale de tu celular: la tarjeta se arma aquí mismo.</p>
 <script>
 const $ = i => document.getElementById(i), v = $("v"), g = v.getContext("2d"), W = 1080, H = 1920;
-const estilos = __ESTILOS__;
+const datos = __DATOS__, estilos = datos.estilos, conFoto = __CON_FOTO__, clave = __CLAVE__;
+// Lo elegido y la foto se recuerdan mientras la app siga abierta, solo en este celular
+let memoria = {};
+try { const p = window.parent; if (!p.__tarjeta || p.__tarjeta.clave !== clave) p.__tarjeta = {clave}; memoria = p.__tarjeta; } catch (_) {}
+const cajon = conFoto ? "verFoto" : "verMes";
+let ver = new Set(memoria[cajon] || datos.inicial);
+const imagen = src => { if (!src) return null; const i = new Image(); i.onload = () => cambia(); i.src = src; return i; };
+const dibuja = (i, x, y) => { if (i && i.complete && i.naturalWidth) g.drawImage(i, x, y); };
 let estilo = estilos[0];
 let foto = null, x = 0.5, y = 0.5, listo = null, espera = 0, turno = 0, pedido = false;
 const di = t => { $("a").textContent = t; };
@@ -332,34 +469,67 @@ function pinta() {
     const e = Math.max(zw / foto.width, zh / foto.height) * $("z").value, w = zw / e, h = zh / e;
     g.drawImage(foto, (foto.width - w) * x, (foto.height - h) * y, w, h, zx, zy, zw, zh);
   }
-  if (estilo.img.complete) g.drawImage(estilo.img, 0, 0);
+  dibuja(estilo.img, 0, 0);
+  estilo.grupos.forEach(p => dibuja(p.i[p.usa.filter(c => ver.has(c)).join(",")], p.x, p.y));
 }
 // Deja lista la imagen final en cuanto la alumna suelta la foto: así Compartir abre al instante
 function cambia() {
   if (!pedido) { pedido = true; requestAnimationFrame(pinta); }
-  if (!foto) return;
+  if (conFoto && !foto) return;
+  if (foto) { memoria.lugar = [x, y]; memoria.zoom = $("z").value; }
   listo = null; $("c").disabled = $("d").disabled = true;
   const mio = ++turno;
   clearTimeout(espera);
   espera = setTimeout(() => { pinta(); v.toBlob(b => {
     if (mio !== turno || !b) return;
-    listo = new File([b], __NOMBRE__, {type: "image/jpeg"});
+    listo = new File([b], __NOMBRE__, {type: b.type});
     $("c").disabled = $("d").disabled = false;
-  }, "image/jpeg", 0.92); }, 180);
+  }, conFoto ? "image/jpeg" : "image/png", 0.92); }, 180);
 }
 estilos.forEach(s => {
-  s.img = new Image();
-  s.img.onload = () => { if (s === estilo) cambia(); };
-  s.img.src = "data:image/png;base64," + s.capa;
+  s.img = imagen(s.capa);
+  s.grupos.forEach(p => { p.i = {}; Object.entries(p.v).forEach(([k, src]) => { p.i[k] = imagen(src); }); });
   const b = document.createElement("button");
   b.type = "button"; b.textContent = s.nombre; b.setAttribute("aria-pressed", s === estilo);
   b.addEventListener("click", () => {
-    estilo = s;
+    estilo = s; memoria.estilo = s.nombre;
     [...$("e").children].forEach(o => o.setAttribute("aria-pressed", o === b));
     cambia();
   });
   $("e").appendChild(b);
 });
+if (conFoto && memoria.estilo) { const i = estilos.findIndex(s => s.nombre === memoria.estilo); if (i > 0) $("e").children[i].click(); }
+if (!conFoto) { $("t").hidden = $("zl").hidden = true; v.setAttribute("aria-label", "Vista previa de tu tarjeta"); di(""); }
+$("e").hidden = estilos.length < 2;
+$("q").addEventListener("click", () => {
+  const abrir = $("h").hidden;
+  $("h").hidden = !abrir; $("q").setAttribute("aria-expanded", abrir); $("q").textContent = abrir ? "×" : "?";
+  $("q").setAttribute("aria-label", abrir ? "Cerrar ayuda" : "Ayuda para poner tu foto");
+});
+datos.opciones.forEach(o => {
+  const b = document.createElement("button");
+  b.type = "button"; b.textContent = o.texto; b.setAttribute("aria-pressed", ver.has(o.clave));
+  b.addEventListener("click", () => {
+    if (ver.has(o.clave)) ver.delete(o.clave); else ver.add(o.clave);
+    memoria[cajon] = [...ver]; b.setAttribute("aria-pressed", ver.has(o.clave)); cambia();
+  });
+  $("rb").appendChild(b);
+});
+$("r").hidden = !datos.opciones.length;
+cambia();
+function conLaFoto() {
+  $("z").disabled = false; v.className = "lista"; $("l").textContent = "Cambiar foto";
+  di("Muévela con un dedo; con dos la acercas."); cambia();
+}
+if (conFoto && memoria.foto) {  // regresó de otra tarjeta: su foto sigue aquí
+  const i = new Image();
+  i.onload = () => {
+    foto = document.createElement("canvas"); foto.width = i.naturalWidth; foto.height = i.naturalHeight;
+    foto.getContext("2d").drawImage(i, 0, 0);
+    [x, y] = memoria.lugar || [0.5, 0.5]; $("z").value = memoria.zoom || 1; conLaFoto();
+  };
+  i.src = memoria.foto;
+}
 $("f").addEventListener("change", () => {
   const archivo = $("f").files[0];
   if (!archivo) return;
@@ -372,8 +542,8 @@ $("f").addEventListener("change", () => {
     foto.width = Math.round(img.naturalWidth * k); foto.height = Math.round(img.naturalHeight * k);
     foto.getContext("2d").drawImage(img, 0, 0, foto.width, foto.height);
     URL.revokeObjectURL(url);
-    x = y = 0.5; $("z").value = 1; $("z").disabled = false; v.className = "lista"; $("l").textContent = "Cambiar foto";
-    di("Toca la foto y muévela con un dedo. Con dos dedos la acercas o alejas."); cambia();
+    x = y = 0.5; $("z").value = 1; conLaFoto();
+    try { memoria.foto = foto.toDataURL("image/jpeg", 0.9); } catch (_) {}
   };
   img.onerror = () => { URL.revokeObjectURL(url); di("No se pudo abrir esa foto. Prueba con otra en JPG o PNG."); };
   img.src = url;
@@ -426,26 +596,3 @@ $("d").addEventListener("click", () => {
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 });
 </script>"""
-
-
-def boton_compartir_html(imagen: bytes, nombre_archivo: str, tipo: str) -> str:
-    """Botón que abre el menú Compartir del celular (Instagram, WhatsApp, guardar imagen)."""
-    datos = base64.b64encode(imagen).decode()
-    return f"""
-<button id="c" style="width:100%;padding:13px 16px;border:none;border-radius:999px;background:{GUINDA};color:#fff;
-font:700 16px -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;cursor:pointer">Compartir</button>
-<div id="a" role="status" style="font:13px -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:{GUINDA_SUAVE};
-margin-top:6px;text-align:center"></div>
-<script>
-const bin = atob("{datos}"), bytes = Uint8Array.from(bin, ch => ch.charCodeAt(0));
-const archivo = new File([bytes], {json.dumps(nombre_archivo)}, {{type: {json.dumps(tipo)}}});
-const aviso = document.getElementById("a");
-document.getElementById("c").addEventListener("click", async () => {{
-  if (!(navigator.canShare && navigator.canShare({{files: [archivo]}}))) {{
-    aviso.textContent = "Este navegador no permite compartir directo. Descarga la imagen y súbela a tu historia.";
-    return;
-  }}
-  try {{ await navigator.share({{files: [archivo]}}); }}
-  catch (e) {{ if (e.name !== "AbortError") aviso.textContent = "No se pudo abrir Compartir. Descarga la imagen y súbela a tu historia."; }}
-}});
-</script>""" + AYUDA_INSTAGRAM
