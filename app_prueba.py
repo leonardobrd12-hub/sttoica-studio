@@ -1925,23 +1925,66 @@ def renovar_paquete(id_al, paquete, monto):
     return a["Nombre"]
 
 
-def tab_alumnas(al):
+def tarjeta_alumna(a) -> str:
+    rest, venc = parse_int(a.get("Clases_Restantes", "")), parse_fecha(a.get("Vencimiento", ""))
+    detalle = [str(a["ID"]), str(a.get("Paquete", "")) or "Sin paquete"]
+    detalle += [f"Quedan {rest}"] if rest is not None else []
+    detalle += [f"Vence {venc.strftime('%d/%m/%Y')}"] if venc else []
+    return tarjeta(
+        f"<div style='display:flex;justify-content:space-between;align-items:center;gap:10px;'>"
+        f"<div><p style='margin:0;font-weight:700;color:#1A1817;'>{escape(str(a['Nombre']))}</p>"
+        f"<p style='margin:0;font-size:0.75rem;color:{TEXTO_SUAVE};'>{escape(' · '.join(detalle))}</p></div>"
+        f"{badge(a['Estado'])}</div>")
+
+
+ALUMNAS_A_LA_VISTA = 6  # cuántas se muestran antes del botón "Ver todas"
+
+
+def directorio(al):
+    """Lista de alumnas con buscador y filtro; al inicio solo se ven unas cuantas, para no bajar tanto."""
     html(titulo("DIRECTORIO DE ALUMNAS"))
     if al.empty:
         st.info("Aún no hay alumnas registradas.")
-    else:
-        cards = ""
-        for _, a in al.iterrows():
-            rest = parse_int(a.get("Clases_Restantes", ""))
-            venc = parse_fecha(a.get("Vencimiento", ""))
-            cards += tarjeta(
-                f"<div style='display:flex;justify-content:space-between;align-items:center;gap:10px;'>"
-                f"<div><p style='margin:0;font-weight:700;color:#1A1817;'>{escape(str(a['Nombre']))}</p>"
-                f"<p style='margin:0;font-size:0.75rem;color:{TEXTO_SUAVE};'>{escape(str(a['ID']))} · {escape(str(a.get('Paquete', '')) or 'Sin paquete')}</p>"
-                f"<p style='margin:2px 0 0 0;font-size:0.75rem;color:{TEXTO_SUAVE};'>"
-                f"Clases: {rest if rest is not None else '—'} · Vence: {venc.strftime('%d/%m/%Y') if venc else '—'}</p></div>"
-                f"{badge(a['Estado'])}</div>")
-        html(cards)
+        return
+    cuantas = Counter(al["Estado"])
+    c1, c2 = st.columns([3, 2])
+    buscar = historial.sencillo(c1.text_input("Buscar", placeholder="Nombre, matrícula o teléfono", key="dir_buscar"))
+    estado = c2.selectbox("Mostrar", ["Todas"] + sorted(cuantas), key="dir_estado",
+                          format_func=lambda e: f"{e} ({len(al) if e == 'Todas' else cuantas[e]})")
+    ver = al if estado == "Todas" else al[al["Estado"] == estado]
+    if buscar:
+        digitos = solo_digitos(buscar)
+        ver = ver[[buscar in historial.sencillo(f"{a['Nombre']} {a['ID']}")
+                   or (len(digitos) >= 4 and digitos in solo_digitos(a.get("Telefono", ""))) for _, a in ver.iterrows()]]
+    if ver.empty:
+        st.caption("No hay alumnas con esa búsqueda.")
+        return
+    todas = st.session_state.get("dir_todas", False)
+    html("".join(tarjeta_alumna(a) for _, a in (ver if todas else ver.head(ALUMNAS_A_LA_VISTA)).iterrows()))
+    if len(ver) > ALUMNAS_A_LA_VISTA:
+        if st.button("Ver menos" if todas else f"Ver todas ({len(ver)})", key="dir_mas", width="stretch"):
+            st.session_state["dir_todas"] = not todas
+            st.rerun()
+
+
+def tab_alumnas(al):
+    # Las opciones van arriba: el directorio crece con cada alumna
+    html(titulo("¿QUÉ QUIERES HACER?"))
+    opciones = {f"{r['Nombre']} · {r['ID']}": str(r["ID"]).strip() for _, r in al.iterrows()}
+
+    if opciones:
+        with st.expander("💳 Registrar pago / renovar paquete"):
+            with st.form("form_pago", clear_on_submit=True):
+                sel = st.selectbox("Alumna", list(opciones.keys()))
+                paquete = st.selectbox("Paquete", list(PAQUETES.keys()))
+                monto = st.number_input("Monto pagado ($ MXN)", min_value=0.0, step=50.0, value=0.0)
+                enviar = st.form_submit_button("Registrar pago", width="stretch")
+            if enviar:
+                if monto <= 0:
+                    st.error("Escribe el monto pagado.")
+                else:
+                    nombre = renovar_paquete(opciones[sel], paquete, monto)
+                    terminar(f"Pago registrado para {nombre}" if nombre else "No encontré a esa alumna en la hoja. Recarga la página.")
 
     with st.expander("➕ Nueva alumna"):
         with st.form("form_nueva_alumna", clear_on_submit=True):
@@ -1974,53 +2017,39 @@ def tab_alumnas(al):
     with st.expander("📥 Subir alumnas con su historial (Excel)", expanded=False):
         seccion_importar()
 
-    if al.empty:
-        return
-    opciones = {f"{r['Nombre']} · {r['ID']}": str(r["ID"]).strip() for _, r in al.iterrows()}
-
-    with st.expander("💳 Registrar pago / renovar paquete"):
-        with st.form("form_pago", clear_on_submit=True):
-            sel = st.selectbox("Alumna", list(opciones.keys()))
-            paquete = st.selectbox("Paquete", list(PAQUETES.keys()))
-            monto = st.number_input("Monto pagado ($ MXN)", min_value=0.0, step=50.0, value=0.0)
-            enviar = st.form_submit_button("Registrar pago", width="stretch")
-        if enviar:
-            if monto <= 0:
-                st.error("Escribe el monto pagado.")
-            else:
-                nombre = renovar_paquete(opciones[sel], paquete, monto)
-                terminar(f"Pago registrado para {nombre}" if nombre else "No encontré a esa alumna en la hoja. Recarga la página.")
-
-    with st.expander("✏️ Cambiar estatus manualmente"):
-        with st.form("form_estatus", clear_on_submit=True):
-            sel = st.selectbox("Alumna ", list(opciones.keys()))
-            nuevo = st.selectbox("Nuevo estatus", ["Pagado", "Pendiente", "Vencido"])
-            enviar = st.form_submit_button("Actualizar estatus", width="stretch")
-        if enviar:
-            idx = fila_alumna(opciones[sel])
-            if idx is None:
-                terminar("No encontré a esa alumna en la hoja. Recarga la página.")
-            a = df_hoja("alumnas").loc[idx]
-            actualizar_celdas("alumnas", idx + 2, {"Estatus_Pago": nuevo})
-            falta = nuevo == "Pagado" and estado_alumna({**a.to_dict(), "Estatus_Pago": nuevo}) == "Sin paquete"
-            terminar("Estatus actualizado. Para que pueda reservar, falta registrar su paquete." if falta
-                     else "Estatus actualizado.")
-
-    with st.expander("🔑 Cambiar PIN de una alumna"):
-        with st.form("form_pin", clear_on_submit=True):
-            sel = st.selectbox("Alumna", list(opciones.keys()), key="pin_alumna")
-            nuevo_pin = st.text_input("Nuevo PIN (4 a 8 dígitos)", max_chars=8)
-            enviar = st.form_submit_button("Guardar PIN", width="stretch")
-        if enviar:
-            p = solo_digitos(nuevo_pin)
-            if len(p) < 4:
-                st.error("El PIN debe tener al menos 4 dígitos.")
-            else:
+    if opciones:
+        with st.expander("✏️ Cambiar estatus manualmente"):
+            with st.form("form_estatus", clear_on_submit=True):
+                sel = st.selectbox("Alumna ", list(opciones.keys()))
+                nuevo = st.selectbox("Nuevo estatus", ["Pagado", "Pendiente", "Vencido"])
+                enviar = st.form_submit_button("Actualizar estatus", width="stretch")
+            if enviar:
                 idx = fila_alumna(opciones[sel])
                 if idx is None:
                     terminar("No encontré a esa alumna en la hoja. Recarga la página.")
-                actualizar_celdas("alumnas", idx + 2, {"PIN": p})
-                terminar(f"PIN actualizado: {p}")
+                a = df_hoja("alumnas").loc[idx]
+                actualizar_celdas("alumnas", idx + 2, {"Estatus_Pago": nuevo})
+                falta = nuevo == "Pagado" and estado_alumna({**a.to_dict(), "Estatus_Pago": nuevo}) == "Sin paquete"
+                terminar("Estatus actualizado. Para que pueda reservar, falta registrar su paquete." if falta
+                         else "Estatus actualizado.")
+
+        with st.expander("🔑 Cambiar PIN de una alumna"):
+            with st.form("form_pin", clear_on_submit=True):
+                sel = st.selectbox("Alumna", list(opciones.keys()), key="pin_alumna")
+                nuevo_pin = st.text_input("Nuevo PIN (4 a 8 dígitos)", max_chars=8)
+                enviar = st.form_submit_button("Guardar PIN", width="stretch")
+            if enviar:
+                p = solo_digitos(nuevo_pin)
+                if len(p) < 4:
+                    st.error("El PIN debe tener al menos 4 dígitos.")
+                else:
+                    idx = fila_alumna(opciones[sel])
+                    if idx is None:
+                        terminar("No encontré a esa alumna en la hoja. Recarga la página.")
+                    actualizar_celdas("alumnas", idx + 2, {"PIN": p})
+                    terminar(f"PIN actualizado: {p}")
+
+    directorio(al)
 
 
 def reservas_afectadas(res, nombre, quitados=None) -> pd.DataFrame:
